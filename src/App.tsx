@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { analyze, PRIORITY_LABEL } from "./analyzer";
 import { applyAnswers, buildBrief, buildChecklist, buildQuestions, copyText, countByStatus, downloadText } from "./exporters";
-import type { Answers, View } from "./exporters";
+import { OptionPicker } from "./components/OptionPicker";
+import type { AnswerSources, Answers, View } from "./exporters";
 import { SAMPLES } from "./samples";
 import type { Analysis, Status } from "./types";
 import { BriefPet, type PetMood } from "./components/BriefPet";
@@ -139,7 +140,7 @@ function ItemCard({
   v: View;
   active: boolean;
   onPick: () => void;
-  onAnswer: (id: string, value: string) => void;
+  onAnswer: (id: string, value: string, source?: "typed" | "option") => void;
 }) {
   const [draft, setDraft] = useState(v.answer ?? "");
   const [open, setOpen] = useState(false);
@@ -189,6 +190,25 @@ function ItemCard({
           <span className={`prio prio-${v.priority}`}>{PRIORITY_LABEL[v.priority]}</span>
           <span>{v.question}</span>
         </p>
+      )}
+
+      {canAnswer && (
+        <OptionPicker
+          v={v}
+          onChoose={(label) => {
+            onAnswer(v.id, label, "option");
+            setDraft(label);
+            setOpen(false);
+          }}
+          onNeedValue={(label) => {
+            setDraft(`${label}: `);
+            setOpen(true);
+          }}
+          onOther={() => {
+            setDraft(v.answer ?? "");
+            setOpen(true);
+          }}
+        />
       )}
 
       {canAnswer && (
@@ -341,6 +361,8 @@ export default function App() {
   const [input, setInput] = useState("");
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [answers, setAnswers] = useState<Answers>({});
+  const [sources, setSources] = useState<AnswerSources>({});
+  const [qMode, setQMode] = useState<"choices" | "plain">("choices");
   const [tab, setTab] = useState<Tab>("review");
   const [viewMode, setViewMode] = useState<ViewMode>("cards");
   const [showCharts, setShowCharts] = useState(true);
@@ -377,7 +399,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const views = useMemo(() => (analysis ? applyAnswers(analysis, answers) : []), [analysis, answers]);
+  const views = useMemo(() => (analysis ? applyAnswers(analysis, answers, sources) : []), [analysis, answers, sources]);
   const counts = countByStatus(views);
   const generated = useMemo(
     () =>
@@ -385,10 +407,10 @@ export default function App() {
         ? {
             brief: buildBrief(analysis, views),
             checklist: buildChecklist(analysis, views),
-            questions: buildQuestions(views),
+            questions: buildQuestions(views, qMode),
           }
         : { brief: "", checklist: "", questions: "" },
-    [analysis, views],
+    [analysis, views, qMode],
   );
 
   useEffect(() => {
@@ -399,6 +421,7 @@ export default function App() {
     const t = raw.trim();
     if (t.length < 5) return;
     setAnswers({});
+    setSources({});
     setEdits({ brief: null, checklist: null, questions: null });
     setActiveId(null);
     setFilter("all");
@@ -415,6 +438,7 @@ export default function App() {
     setAnalysis(null);
     setInput("");
     setAnswers({});
+    setSources({});
     setQuery("");
     setConfirmedOpen(false);
     setFilter("all");
@@ -442,11 +466,17 @@ export default function App() {
     );
   };
 
-  const setAnswer = (id: string, value: string) => {
+  const setAnswer = (id: string, value: string, source: "typed" | "option" = "typed") => {
     const target = views.find((v) => v.id === id);
     setAnswers((a) => {
       const n = { ...a };
       if (value.trim()) n[id] = value;
+      else delete n[id];
+      return n;
+    });
+    setSources((m) => {
+      const n = { ...m };
+      if (value.trim()) n[id] = source;
       else delete n[id];
       return n;
     });
@@ -1118,14 +1148,43 @@ export default function App() {
                       )}
 
                       {tab === "questions" && (
-                        <Editor
-                          label="questions"
-                          filename="questions.md"
-                          generated={generated.questions}
-                          value={edits.questions ?? generated.questions}
-                          onChange={(v) => setEdits((e) => ({ ...e, questions: v }))}
-                          onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
-                        />
+                        <>
+                          <div className="q-mode" role="group" aria-label="Question format">
+                            <button
+                              type="button"
+                              className={`q-mode-btn${qMode === "choices" ? " is-on" : ""}`}
+                              aria-pressed={qMode === "choices"}
+                              onClick={() => {
+                                setQMode("choices");
+                                setEdits((e) => ({ ...e, questions: null }));
+                              }}
+                            >
+                              Multiple choice
+                            </button>
+                            <button
+                              type="button"
+                              className={`q-mode-btn${qMode === "plain" ? " is-on" : ""}`}
+                              aria-pressed={qMode === "plain"}
+                              onClick={() => {
+                                setQMode("plain");
+                                setEdits((e) => ({ ...e, questions: null }));
+                              }}
+                            >
+                              Plain questions
+                            </button>
+                            <span className="muted q-mode-hint">
+                              Multiple choice lets the client reply with just a number and letter. Switching resets your edits to this tab.
+                            </span>
+                          </div>
+                          <Editor
+                            label="questions"
+                            filename="questions.md"
+                            generated={generated.questions}
+                            value={edits.questions ?? generated.questions}
+                            onChange={(v) => setEdits((e) => ({ ...e, questions: v }))}
+                            onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
+                          />
+                        </>
                       )}
                     </div>
                   </div>

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { PRIORITY_LABEL } from "../analyzer";
 import type { View } from "../exporters";
+import { OptionPicker } from "./OptionPicker";
 import type { Status } from "../types";
 
 interface ReviewTableProps {
@@ -8,7 +9,7 @@ interface ReviewTableProps {
   activeId: string | null;
   statusInfo: Record<Status, { label: string; icon: string; blurb: string }>;
   onPick: (id: string) => void;
-  onAnswer: (id: string, value: string) => void;
+  onAnswer: (id: string, value: string, source?: "typed" | "option") => void;
 }
 
 function TableRow({
@@ -22,7 +23,7 @@ function TableRow({
   active: boolean;
   statusInfo: Record<Status, { label: string; icon: string; blurb: string }>;
   onPick: () => void;
-  onAnswer: (id: string, value: string) => void;
+  onAnswer: (id: string, value: string, source?: "typed" | "option") => void;
 }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(v.answer ?? "");
@@ -97,6 +98,27 @@ function TableRow({
           )}
         </div>
       </div>
+
+      {canAnswer && (
+        <div className="row-picker">
+          <OptionPicker
+            v={v}
+            onChoose={(label) => {
+              onAnswer(v.id, label, "option");
+              setDraft(label);
+              setOpen(false);
+            }}
+            onNeedValue={(label) => {
+              setDraft(`${label}: `);
+              setOpen(true);
+            }}
+            onOther={() => {
+              setDraft(v.answer ?? "");
+              setOpen(true);
+            }}
+          />
+        </div>
+      )}
 
       {open && canAnswer && (
         <form

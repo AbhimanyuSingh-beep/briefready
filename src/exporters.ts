@@ -1,17 +1,27 @@
 import type { Analysis, Category, Item, Status } from "./types";
 import { PRIORITY_LABEL } from "./analyzer";
+import { letterFor, pickerFor, pickerQuestion } from "./picker";
+import type { PickerOption } from "./picker";
 
 export type Answers = Record<string, string>;
+/** Where an answer came from: typed by the user, or picked from the option chips */
+export type AnswerSources = Record<string, "typed" | "option">;
 export interface View extends Item {
   /** Effective status: an answer added by the user counts as confirmed */
   eff: Status;
   answer?: string;
+  answerSource?: "typed" | "option";
 }
 
-export function applyAnswers(a: Analysis, answers: Answers): View[] {
+export function applyAnswers(a: Analysis, answers: Answers, sources: AnswerSources = {}): View[] {
   return a.items.map((i) => {
     const answer = answers[i.id]?.trim();
-    return { ...i, eff: answer ? "confirmed" : i.status, answer: answer || undefined };
+    return {
+      ...i,
+      eff: answer ? "confirmed" : i.status,
+      answer: answer || undefined,
+      answerSource: answer ? sources[i.id] ?? "typed" : undefined,
+    };
   });
 }
 
@@ -35,7 +45,10 @@ const TBC = "To be confirmed";
 const order: Record<Status, number> = { confirmed: 0, unclear: 1, missing: 2 };
 
 function line(v: View): string {
-  if (v.answer) return `- ${v.title}: ${v.answer} (added by you, not from the original request)`;
+  if (v.answer) {
+    const how = v.answerSource === "option" ? "chosen by you from the options" : "added by you";
+    return `- ${v.title}: ${v.answer} (${how}, not from the original request)`;
+  }
   const q = v.quotes.map((x) => `“${x.text}”`).join(" and ");
   if (v.eff === "confirmed") {
     const value = v.value && !q.includes(v.value) ? `: ${v.value}` : "";
@@ -84,21 +97,55 @@ export function buildChecklist(a: Analysis, views: View[]): string {
   return out.join("\n") + "\n";
 }
 
-export function buildQuestions(views: View[]): string {
+export interface QuestionEntry {
+  /** Number shown to the client (1, 2, 3 ...) */
+  n: number;
+  itemId: string;
+  priority: 1 | 2 | 3;
+  /** The question text */
+  text: string;
+  /** Concrete options the client can choose from, when the point has them */
+  options: PickerOption[] | null;
+}
+
+/** The numbered questions for every point that is still open. */
+export function questionEntries(views: View[], mode: "choices" | "plain" = "choices"): QuestionEntry[] {
   const open = views.filter((v) => v.eff !== "confirmed" && v.question);
-  if (!open.length) return "Nothing left to ask. Every point is confirmed.\n";
   const seen = new Set<string>();
-  const out: string[] = ["Hi! Thanks for your request. Before I start, could you help me with a few quick questions?", ""];
+  const out: QuestionEntry[] = [];
   let n = 1;
   for (const p of [1, 2, 3] as const) {
-    const group = open.filter((v) => v.priority === p && !seen.has(v.question!));
-    if (!group.length) continue;
-    out.push(`${PRIORITY_LABEL[p]}:`);
-    for (const v of group) {
-      seen.add(v.question!);
-      out.push(`${n++}. ${v.question}`);
+    for (const v of open.filter((x) => x.priority === p)) {
+      const set = mode === "choices" ? pickerFor(v) : null;
+      const text = set ? pickerQuestion(v, set) : v.question!;
+      if (seen.has(text)) continue;
+      seen.add(text);
+      out.push({ n: n++, itemId: v.id, priority: p, text, options: set ? set.options : null });
     }
-    out.push("");
+  }
+  return out;
+}
+
+export function buildQuestions(views: View[], mode: "choices" | "plain" = "choices"): string {
+  const entries = questionEntries(views, mode);
+  if (!entries.length) return "Nothing left to ask. Every point is confirmed.\n";
+  const out: string[] = ["Hi! Thanks for your request. Before I start, could you help me with a few quick questions?", ""];
+  let last = 0;
+  for (const e of entries) {
+    if (e.priority !== last) {
+      if (last) out.push("");
+      out.push(`${PRIORITY_LABEL[e.priority]}:`);
+      last = e.priority;
+    }
+    out.push(`${e.n}. ${e.text}`);
+    if (e.options) {
+      e.options.forEach((opt, i) => out.push(`   ${letterFor(i)}) ${opt.label}${opt.needsValue ? ": ____" : ""}`));
+      out.push(`   ${letterFor(e.options.length)}) Something else: ____`);
+    }
+  }
+  out.push("");
+  if (entries.some((e) => e.options)) {
+    out.push("To save time, you can reply with just the number and letter, for example: 1b 2a. If you pick a choice with a blank, add your answer after it, for example: 3e 15 Dec.");
   }
   out.push("Thanks! Once I have these answers I can confirm the scope and timeline.");
   return out.join("\n") + "\n";

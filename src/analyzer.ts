@@ -141,6 +141,8 @@ const CONTENT_WORDS = /\b(?:content|text|copy|images?|photos?|logo|assets?|mater
 interface Vague {
   re: RegExp;
   group: string;
+  /** Option set used by the vague-word picker (see picker.ts) */
+  key: string;
   why: string;
   q: string;
   p: 1 | 2 | 3;
@@ -163,6 +165,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:asap|as soon as possible|urgent(?:ly)?|quick(?:ly)?(?!\s+(?:call|question|chat|meeting|note|word|look|favou?r))|soon|immediately|right away|rush(?:ed)?|fast turnaround|tight deadline|last[- ]minute|in a hurry|at the earliest)\b/i,
     group: "timeline",
+    key: "timeline",
     why: "Urgency words do not give a date. Two people can read them as two days or two months.",
     q: 'You said "%t": what exact date do you need this by?',
     p: 1,
@@ -171,6 +174,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:cheap(?:er|est)?|affordable|low[- ]cost|budget[- ]friendly|low budget|inexpensive|reasonable (?:price|rate|cost)|not (?:too )?expensive|within (?:my )?budget|small budget|tight budget)\b/i,
     group: "budget",
+    key: "budget",
     why: "A price word is not a budget. It does not say how much can be spent.",
     q: 'You said "%t": what budget or price range do you have in mind?',
     p: 1,
@@ -179,6 +183,7 @@ const VAGUE: Vague[] = [
   {
     re: /\bmodern\b/i,
     group: "style",
+    key: "modern",
     why: "A style word with no reference. People picture very different things.",
     q: 'You said "%t": can you share 2 or 3 examples you like and say what you like about them?',
     p: 2,
@@ -186,6 +191,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:simple|minimal(?:ist)?|clean|basic)\b/i,
     group: "style",
+    key: "simple",
     why: "Could mean few features, few colours or an easy interface.",
     q: 'By "%t", do you mean fewer features, a plain look, or easy to use? Any examples?',
     p: 2,
@@ -193,6 +199,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:beautiful|attractive|nice(?:[- ]looking)?|good[- ]looking|stunning|eye[- ]catching|sleek|elegant|cool|creative|unique|catchy|amazing|awesome|impressive)\b/i,
     group: "style",
+    key: "taste",
     why: "A taste word. It cannot be checked against anything.",
     q: 'What does "%t" look like to you? A link or a sample helps.',
     p: 2,
@@ -200,6 +207,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:professional|high[- ]quality|premium|top[- ]notch|best|world[- ]class|polished)\b/i,
     group: "quality",
+    key: "quality",
     why: "A quality word with no standard to measure it against.",
     q: 'What would make it feel "%t" to you (examples, standards or a comparison)?',
     p: 3,
@@ -207,6 +215,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:user[- ]friendly|easy[- ]to[- ]use|easy to use|intuitive|seamless|smooth|easy)\b/i,
     group: "usability",
+    key: "usability",
     why: "Ease of use depends on who is using it and for what.",
     q: 'What should be "%t", and for whom? For example: "a first-time visitor can order in under 2 minutes".',
     p: 3,
@@ -214,6 +223,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:fast(?:er)?(?: loading)?|high[- ]performance|lightweight|snappy)\b/i,
     group: "performance",
+    key: "performance",
     why: "Speed has no number. It could mean quick delivery or a quick-loading product.",
     q: 'Does "%t" mean fast delivery of the work or fast loading of the product? Is there a target?',
     p: 2,
@@ -221,6 +231,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:scalable|scalability|robust|secure|safe|reliable|future[- ]proof|enterprise[- ]grade)\b/i,
     group: "quality",
+    key: "secure",
     why: "No target is given: how many users, what must be protected, which standard.",
     q: 'What does "%t" mean here: how many users, what data must be protected, or which standards?',
     p: 3,
@@ -228,6 +239,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:etc\b\.?|and so on|and more|and stuff|and things|whatever (?:else )?(?:is )?needed|anything else|and all that|and other things|you know)\b|\bwhatever\b|\bsomething (?:like|similar)\b|\bstuff\b/i,
     group: "scope",
+    key: "scope",
     why: "Open-ended wording. The scope has no edge, so it can keep growing.",
     q: 'You wrote "%t": can you list everything that is included so we agree on the scope?',
     p: 1,
@@ -235,6 +247,7 @@ const VAGUE: Vague[] = [
   {
     re: /\bunlimited (?:revisions?|changes|edits)\b/i,
     group: "revisions",
+    key: "revisions",
     why: '"Unlimited" is not a number and can turn into endless rework.',
     q: "How many rounds of revisions should be included?",
     p: 2,
@@ -243,6 +256,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:free (?:test|trial|sample) (?:task|project|work)|unpaid (?:test|trial)|pay (?:you )?(?:later|after)|exposure|equity only)\b/i,
     group: "risk",
+    key: "risk",
     why: "A payment or risk term worth discussing before any work starts.",
     q: 'You mentioned "%t": what is the payment arrangement, and is any trial work paid?',
     p: 1,
@@ -251,6 +265,7 @@ const VAGUE: Vague[] = [
   {
     re: /\b(?:a few|few|some|several|many|a couple of|a lot of|lots of|multiple|numerous|a bunch of)\s+\w+/i,
     group: "quantity",
+    key: "quantity",
     why: "An amount without a number.",
     q: 'You wrote "%t": what exact number do you need?',
     p: 1,
@@ -396,8 +411,8 @@ export function analyze(text: string): Analysis {
   };
   const confirmed = (category: Category, title: string, quote: Quote, value?: string, detail = "Stated in the request.") =>
     add({ status: "confirmed", category, title, value, detail, quotes: [quote] });
-  const missing = (category: Category, title: string, detail: string, question: string, priority: 1 | 2 | 3) =>
-    add({ status: "missing", category, title, detail, quotes: [], question, priority });
+  const missing = (category: Category, title: string, detail: string, question: string, priority: 1 | 2 | 3, optionKey?: string) =>
+    add({ status: "missing", category, title, detail, quotes: [], question, priority, optionKey });
 
   // 1. Deliverables
   const typesFound: string[] = [];
@@ -431,7 +446,7 @@ export function analyze(text: string): Analysis {
       add({
         status: "unclear", category: "Wording", title: `“${q.text}” (amount)`, quotes: [q],
         detail: "An amount of pages without a number.",
-        question: `You wrote "${q.text}": how many pages do you need, and which ones?`, priority: 1,
+        question: `You wrote "${q.text}": how many pages do you need, and which ones?`, priority: 1, optionKey: "pages",
       });
       pagesState = "unclear";
     }
@@ -515,7 +530,7 @@ export function analyze(text: string): Analysis {
       add({
         status: "unclear", category: v.category ?? "Wording",
         title: `“${q.text}” (${GROUP_LABEL[v.group] ?? v.group})`, quotes: [q],
-        detail: v.why, question: v.q.replace("%t", q.text), priority: v.p,
+        detail: v.why, question: v.q.replace("%t", q.text), priority: v.p, optionKey: v.key,
       });
     }
   }
@@ -527,7 +542,7 @@ export function analyze(text: string): Analysis {
     add({
       status: "unclear", category: "Wording", title: `“${q.text}” (reference)`, quotes: [q],
       detail: "A reference to something existing. It does not say which parts to copy and which to change.",
-      question: `You mentioned "${q.text}": which parts (look, features, flow) do you want, and what should be different?`, priority: 1,
+      question: `You mentioned "${q.text}": which parts (look, features, flow) do you want, and what should be different?`, priority: 1, optionKey: "reference",
     });
   }
 
@@ -537,15 +552,15 @@ export function analyze(text: string): Analysis {
   }
   // deadline
   if (!hasDate && !unclearGroups.has("timeline")) {
-    missing("Timeline", "Deadline", "No date or timeframe was given.", "What date do you need this by, and are there milestones before then?", 1);
+    missing("Timeline", "Deadline", "No date or timeframe was given.", "What date do you need this by, and are there milestones before then?", 1, "timeline");
   }
   // budget
   if (!hasBudget && !unclearGroups.has("budget")) {
-    missing("Budget", "Budget", "No budget or price was given.", "What is your budget or price range for this work?", 1);
+    missing("Budget", "Budget", "No budget or price was given.", "What is your budget or price range for this work?", 1, "budget");
   }
   // pages
   if (typesFound.some((t) => t === "Website" || t === "Online store") && pagesState === "none") {
-    missing("Deliverable", "Number of pages", "The request does not say how many pages or which ones.", "How many pages do you need, and which ones (for example home, about, contact)?", 1);
+    missing("Deliverable", "Number of pages", "The request does not say how many pages or which ones.", "How many pages do you need, and which ones (for example home, about, contact)?", 1, "pages");
   }
   // features
   if (typesFound.some((t) => APPS.includes(t)) && featureCount === 0) {
@@ -554,7 +569,7 @@ export function analyze(text: string): Analysis {
   // content and assets
   const needsContent = typesFound.some((t) => !["Chatbot / AI", "API / automation"].includes(t));
   if (needsContent && !contentOwned) {
-    missing("Responsibility", "Who provides content and assets", "Nobody was named for text, images, logo or other material.", "Who will provide the text, images, logo and other material, and by when?", 1);
+    missing("Responsibility", "Who provides content and assets", "Nobody was named for text, images, logo or other material.", "Who will provide the text, images, logo and other material, and by when?", 1, "content");
   }
   // type-specific and common specs
   const wanted = new Set(typesFound);
@@ -566,7 +581,7 @@ export function analyze(text: string): Analysis {
       const q = quoteOf(text, m);
       if (q.text && !isTaken(q)) confirmed(s.category, s.title, q, q.text);
     } else if (!(s.unclearGroup && unclearGroups.has(s.unclearGroup))) {
-      missing(s.category, s.title, "The request does not settle this.", s.q, s.p);
+      missing(s.category, s.title, "The request does not settle this.", s.q, s.p, `spec:${s.key}`);
     }
   }
 
@@ -578,7 +593,7 @@ export function analyze(text: string): Analysis {
   }
 
   // 11. Conflicting wording
-  const pair = (a: RegExp, b: RegExp, why: string, question: string) => {
+  const pair = (a: RegExp, b: RegExp, why: string, question: string, optionKey: string) => {
     const ma = allMatches(a, text)[0];
     const mb = allMatches(b, text)[0];
     if (!ma || !mb) return;
@@ -586,20 +601,20 @@ export function analyze(text: string): Analysis {
     const qb = quoteOf(text, mb);
     add({
       status: "unclear", category: "Decision", title: `Possible conflict: “${qa.text}” and “${qb.text}”`,
-      quotes: [qa, qb], detail: why, question, priority: 1,
+      quotes: [qa, qb], detail: why, question, priority: 1, optionKey,
     });
   };
   pair(/\b(?:simple|minimal(?:ist)?|basic)\b/i, /\b(?:enterprise|advanced|full[- ]featured|complex|everything)\b/i,
-    "These two pull in opposite directions.", "You asked for something simple and also something advanced. Which matters more, and what can wait?");
+    "These two pull in opposite directions.", "You asked for something simple and also something advanced. Which matters more, and what can wait?", "conflict-simple");
   pair(/\b(?:cheap|low[- ]cost|affordable|low budget)\b/i, /\b(?:premium|high[- ]end|luxury|top[- ]notch|world[- ]class)\b/i,
-    "A low price and a premium result are rarely both possible.", "You mentioned a low price and a premium result. What is the budget, and what is the priority?");
+    "A low price and a premium result are rarely both possible.", "You mentioned a low price and a premium result. What is the budget, and what is the priority?", "conflict-price");
   if (unclearGroups.has("timeline") && (featureCount >= 4 || (pn && (numOf(pn[1]) ?? 0) >= 8))) {
     const u = items.find((i) => i.status === "unclear" && i.title.includes("(timing)"));
     if (u) {
       add({
         status: "unclear", category: "Decision", title: "Tight timing against a large scope", quotes: [...u.quotes],
         detail: "Urgent timing is asked for, and the request also lists many features or pages.",
-        question: "Given the number of features, which ones must be ready first, and which can come later?", priority: 1,
+        question: "Given the number of features, which ones must be ready first, and which can come later?", priority: 1, optionKey: "conflict-timing",
       });
     }
   }

@@ -32,6 +32,8 @@ export interface Item {
   question?: string;
   /** 1 = ask before quoting, 2 = ask before starting, 3 = can wait */
   priority: 1 | 2 | 3;
+  /** Which set of concrete options (see picker.ts) fits this unclear or missing point */
+  optionKey?: string;
 }
 
 export interface Analysis {

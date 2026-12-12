@@ -95,3 +95,7 @@ After deploying, open the link in a private window to check it loads without sig
 1. **AI-assisted extraction with a quote verifier.** Use a language model to catch points the rules miss, and keep only results whose quotes are verified in the original text.
 2. **Vague-word picker.** Turn "quickly" or "modern" into concrete options the client can choose from, so questions ask for a decision, not an essay.
 3. **Answer merge.** Paste the client's reply and have Unclear and Missing points update automatically, with a version history of the brief.
+
+## Round 3 – Improvement 2: Vague-word picker
+
+Every Unclear point and common Missing decision (deadline, budget, pages, content owner, …) now offers concrete options as one-click chips (for example "quickly" → 48 hours / 1 week / 1 month / a date). Picking one marks the point "Confirmed by you" and the brief says it was *chosen by you from the options*, never quoted from the request. The Questions tab can generate a multiple-choice message for the client ("1b 2a 3 …") or the plain version. Covered by `src/picker.test.ts`.
