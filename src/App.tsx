@@ -8,6 +8,7 @@ import { VersionPanels } from "./components/VersionPanels";
 import type { Change } from "./merge";
 import { applyChanges, currentVersion, initialVersion, isDirty, restoreVersion } from "./versions";
 import type { Version } from "./versions";
+import { clearSession, loadSession, saveSession } from "./session";
 import type { AnswerSources, Answers, View } from "./exporters";
 import { SAMPLES } from "./samples";
 import type { Analysis, Status } from "./types";
@@ -367,16 +368,18 @@ function Editor({
 }
 
 export default function App() {
-  const [input, setInput] = useState("");
-  const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  // A refresh restores the last session from this browser's localStorage (nothing is sent anywhere)
+  const [restored] = useState(() => loadSession());
+  const [input, setInput] = useState(restored?.analysis.text ?? "");
+  const [analysis, setAnalysis] = useState<Analysis | null>(restored?.analysis ?? null);
   const [aiOn, setAiOn] = useState(true);
   const [aiBusy, setAiBusy] = useState(false);
   const aiRun = useRef(0);
-  const [answers, setAnswers] = useState<Answers>({});
-  const [sources, setSources] = useState<AnswerSources>({});
-  const [versions, setVersions] = useState<Version[]>([]);
+  const [answers, setAnswers] = useState<Answers>(restored?.answers ?? {});
+  const [sources, setSources] = useState<AnswerSources>(restored?.sources ?? {});
+  const [versions, setVersions] = useState<Version[]>(restored?.versions ?? []);
   const [viewId, setViewId] = useState<string | null>(null);
-  const [qMode, setQMode] = useState<"choices" | "plain">("choices");
+  const [qMode, setQMode] = useState<"choices" | "plain">(restored?.qMode ?? "choices");
   const [tab, setTab] = useState<Tab>("review");
   const [viewMode, setViewMode] = useState<ViewMode>("cards");
   const [showCharts, setShowCharts] = useState(true);
@@ -434,6 +437,11 @@ export default function App() {
     if (analysis) headingRef.current?.focus();
   }, [analysis]);
 
+  // Keep the session in this browser. Only "New request" clears it, so "Edit request" never loses work.
+  useEffect(() => {
+    if (analysis) saveSession({ analysis, answers, sources, versions, qMode });
+  }, [analysis, answers, sources, versions, qMode]);
+
   const runWithText = (raw: string) => {
     const t = raw.trim();
     if (t.length < 5) return;
@@ -467,6 +475,7 @@ export default function App() {
   const run = () => runWithText(input);
 
   const reset = () => {
+    clearSession();
     aiRun.current++;
     setAiBusy(false);
     setAnalysis(null);
@@ -882,7 +891,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <p className="privacy">Nothing is stored. With “AI assist” off, your text stays in this browser. With it on, the text is sent once to IBM watsonx.ai to find extra points.</p>
+                <p className="privacy">Nothing is stored on a server. Your current session (request, answers and versions) is kept only in this browser so a refresh does not lose it; “New request” clears it. With “AI assist” off, your text stays in this browser. With it on, the text is sent once to IBM watsonx.ai to find extra points.</p>
               </section>
             ) : (
               <section className="results-layout" aria-labelledby="res-h">

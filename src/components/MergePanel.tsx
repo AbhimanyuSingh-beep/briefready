@@ -122,7 +122,7 @@ export function MergePanel({ analysis, versions, answers, sources, onApply }: Me
           </button>
         )}
       </div>
-      <p className="caption merge-privacy">Matching happens in this browser. Nothing leaves the browser for this feature: there are no network calls.</p>
+      <p className="caption merge-privacy">Matching happens in this browser. Nothing leaves the browser for this feature: there are no network calls. Your answers and versions are kept only in this browser’s local storage until you press “New request”.</p>
 
       <div role="status" aria-live="polite" className="merge-status">
         {done && <p className="merge-done">{done}</p>}
