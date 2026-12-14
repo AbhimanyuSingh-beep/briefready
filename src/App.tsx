@@ -3,6 +3,11 @@ import { analyze, PRIORITY_LABEL } from "./analyzer";
 import { enhanceWithAi } from "./aiClient";
 import { applyAnswers, buildBrief, buildChecklist, buildQuestions, copyText, countByStatus, downloadText } from "./exporters";
 import { OptionPicker } from "./components/OptionPicker";
+import { MergePanel } from "./components/MergePanel";
+import { VersionPanels } from "./components/VersionPanels";
+import type { Change } from "./merge";
+import { applyChanges, currentVersion, initialVersion, isDirty, restoreVersion } from "./versions";
+import type { Version } from "./versions";
 import type { AnswerSources, Answers, View } from "./exporters";
 import { SAMPLES } from "./samples";
 import type { Analysis, Status } from "./types";
@@ -369,6 +374,8 @@ export default function App() {
   const aiRun = useRef(0);
   const [answers, setAnswers] = useState<Answers>({});
   const [sources, setSources] = useState<AnswerSources>({});
+  const [versions, setVersions] = useState<Version[]>([]);
+  const [viewId, setViewId] = useState<string | null>(null);
   const [qMode, setQMode] = useState<"choices" | "plain">("choices");
   const [tab, setTab] = useState<Tab>("review");
   const [viewMode, setViewMode] = useState<ViewMode>("cards");
@@ -408,16 +415,19 @@ export default function App() {
 
   const views = useMemo(() => (analysis ? applyAnswers(analysis, answers, sources) : []), [analysis, answers, sources]);
   const counts = countByStatus(views);
+  const current = currentVersion(versions);
+  // "v2", or "v2 + your edits" when answers were typed by hand after the last version
+  const briefLabel = current ? (isDirty(current, answers, sources) ? `${current.label} + your edits` : current.label) : undefined;
   const generated = useMemo(
     () =>
       analysis
         ? {
-            brief: buildBrief(analysis, views),
+            brief: buildBrief(analysis, views, briefLabel),
             checklist: buildChecklist(analysis, views),
             questions: buildQuestions(views, qMode),
           }
         : { brief: "", checklist: "", questions: "" },
-    [analysis, views, qMode],
+    [analysis, views, qMode, briefLabel],
   );
 
   useEffect(() => {
@@ -429,6 +439,8 @@ export default function App() {
     if (t.length < 5) return;
     setAnswers({});
     setSources({});
+    setVersions([initialVersion()]);
+    setViewId(null);
     setEdits({ brief: null, checklist: null, questions: null });
     setActiveId(null);
     setFilter("all");
@@ -461,6 +473,8 @@ export default function App() {
     setInput("");
     setAnswers({});
     setSources({});
+    setVersions([]);
+    setViewId(null);
     setQuery("");
     setConfirmedOpen(false);
     setFilter("all");
@@ -511,6 +525,33 @@ export default function App() {
     } else if (target) {
       setPetEvent({ mood: "curious", message: `Cleared answer for “${target.title}”.` });
     }
+  };
+
+  /** The user has ticked the changes they accept: write them in and make the next version. */
+  const applyMerge = (accepted: Change[], replyText: string) => {
+    if (!analysis) return;
+    const r = applyChanges(versions, analysis, answers, sources, accepted, replyText);
+    if (!r.created) return;
+    setVersions(r.versions);
+    setAnswers(r.answers);
+    setSources(r.sources);
+    setViewId(null);
+    setConfirmedOpen(true);
+    setPetEvent({ mood: "happy", message: `Brief is now ${r.created.label}. ${r.created.changes?.length ?? 0} answers added from the client's reply.` });
+  };
+
+  const restore = (id: string) => {
+    if (!analysis) return;
+    const r = restoreVersion(versions, id, analysis);
+    if (!r.created) {
+      setViewId(null);
+      return;
+    }
+    setVersions(r.versions);
+    setAnswers(r.answers);
+    setSources(r.sources);
+    setViewId(null);
+    setPetEvent({ mood: "happy", message: `Restored ${r.created.restoredFrom} as ${r.created.label}. History is kept.` });
   };
 
   const handleNavigate = (dest: NavDestination) => {
@@ -632,7 +673,7 @@ export default function App() {
           <header className="topbar">
             <div className="topbar-left">
               <span className="topbar-title">
-                {analysis ? TAB_LABELS[tab] : "Dashboard"}
+                {analysis ? (tab === "brief" && briefLabel ? `Brief ${briefLabel}` : TAB_LABELS[tab]) : "Dashboard"}
               </span>
               {analysis && (
                 <span className="topbar-chip">
@@ -848,7 +889,7 @@ export default function App() {
                 <div className="res-head">
                   <div>
                     <h1 id="res-h" tabIndex={-1} ref={headingRef}>
-                      {TAB_LABELS[tab]}
+                      {tab === "brief" && briefLabel ? `Brief ${briefLabel}` : TAB_LABELS[tab]}
                     </h1>
                     <p className="caption">
                       Project type:{" "}
@@ -1161,14 +1202,17 @@ export default function App() {
                       )}
 
                       {tab === "brief" && (
-                        <Editor
-                          label="brief"
-                          filename="brief.md"
-                          generated={generated.brief}
-                          value={edits.brief ?? generated.brief}
-                          onChange={(v) => setEdits((e) => ({ ...e, brief: v }))}
-                          onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
-                        />
+                        <>
+                          <Editor
+                            label="brief"
+                            filename="brief.md"
+                            generated={generated.brief}
+                            value={edits.brief ?? generated.brief}
+                            onChange={(v) => setEdits((e) => ({ ...e, brief: v }))}
+                            onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
+                          />
+                          <VersionPanels analysis={analysis} versions={versions} viewId={viewId} onView={setViewId} onRestore={restore} quietWhenSingle />
+                        </>
                       )}
 
                       {tab === "checklist" && (
@@ -1219,6 +1263,8 @@ export default function App() {
                             onChange={(v) => setEdits((e) => ({ ...e, questions: v }))}
                             onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
                           />
+                          <MergePanel analysis={analysis} versions={versions} answers={answers} sources={sources} onApply={applyMerge} />
+                          <VersionPanels analysis={analysis} versions={versions} viewId={viewId} onView={setViewId} onRestore={restore} />
                         </>
                       )}
                     </div>

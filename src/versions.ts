@@ -173,3 +173,13 @@ export function restoreVersion(versions: Version[], id: string, analysis: Analys
   };
   return { versions: [...versions, created], answers: created.answers, sources: created.sources, created };
 }
+
+const sameMap = (a: Record<string, string>, b: Record<string, string>) => {
+  const ka = Object.keys(a).filter((k) => a[k]?.trim());
+  const kb = Object.keys(b).filter((k) => b[k]?.trim());
+  return ka.length === kb.length && ka.every((k) => a[k].trim() === b[k]?.trim());
+};
+
+/** True when the live answers differ from a saved version (for example after typing an answer by hand). */
+export const isDirty = (version: Pick<Version, "answers" | "sources"> | undefined, answers: Answers, sources: AnswerSources): boolean =>
+  !version || !sameMap(version.answers, answers) || !sameMap(version.sources, Object.fromEntries(Object.entries(sources).filter(([k]) => answers[k]?.trim())));

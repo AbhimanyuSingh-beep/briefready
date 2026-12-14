@@ -3,7 +3,7 @@ import { analyze } from "./analyzer";
 import { applyAnswers, buildBrief, buildQuestions, countByStatus, questionEntries } from "./exporters";
 import { parseReply } from "./merge";
 import type { Change } from "./merge";
-import { applyChanges, currentVersion, diffVersions, entriesForVersion, initialVersion, planReply, restoreVersion, settledCount } from "./versions";
+import { applyChanges, currentVersion, diffVersions, entriesForVersion, initialVersion, isDirty, planReply, restoreVersion, settledCount } from "./versions";
 import type { Version } from "./versions";
 
 const T0 = new Date("2026-12-13T10:00:00.000Z");
@@ -234,5 +234,17 @@ describe("end to end: analyse, ask, reply, review, apply", () => {
     // free text the user accepts later is labelled "added by you"
     const r3 = applyChanges(r.versions, a, r.answers, r.sources, plan.changes.filter((c) => c.entryN === 3), "3: about 5 pages", T2);
     expect(buildBrief(a, applyAnswers(a, r3.answers, r3.sources), "v3")).toContain("Number of pages: about 5 pages (added by you, not from the original request)");
+  });
+});
+
+describe("isDirty", () => {
+  it("is false when the live answers equal the version, true after a hand edit", () => {
+    const v = { answers: { i4: "20k" }, sources: { i4: "typed" as const } };
+    expect(isDirty(v, { i4: "20k" }, { i4: "typed" })).toBe(false);
+    expect(isDirty(v, { i4: " 20k " }, { i4: "typed" })).toBe(false);
+    expect(isDirty(v, { i4: "25k" }, { i4: "typed" })).toBe(true);
+    expect(isDirty(v, { i4: "20k" }, { i4: "option" })).toBe(true);
+    expect(isDirty(v, { i4: "20k", i5: "1 page" }, { i4: "typed", i5: "option" })).toBe(true);
+    expect(isDirty(undefined, {}, {})).toBe(true);
   });
 });
