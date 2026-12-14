@@ -45,7 +45,7 @@ The Review screen shows the "Before I can quote" gaps first. Lower-priority miss
 - React 18 + TypeScript, built with Vite. Plain CSS, no UI library.
 - Analysis engine in `src/analyzer.ts` (rule-based and deterministic). Exporters in `src/exporters.ts`.
 - Tests with Vitest (`src/analyzer.test.ts`, 28 tests).
-- Runs fully in the browser. The pasted text is never sent anywhere.
+- The rules engine runs fully in the browser. Text is sent to IBM watsonx.ai only when the “AI assist” switch is on (see Improvement 1 below).
 
 ```
 src/
@@ -99,3 +99,20 @@ After deploying, open the link in a private window to check it loads without sig
 ## Round 3 – Improvement 2: Vague-word picker
 
 Every Unclear point and common Missing decision (deadline, budget, pages, content owner, …) now offers concrete options as one-click chips (for example "quickly" → 48 hours / 1 week / 1 month / a date). Picking one marks the point "Confirmed by you" and the brief says it was *chosen by you from the options*, never quoted from the request. The Questions tab can generate a multiple-choice message for the client ("1b 2a 3 …") or the plain version. Covered by `src/picker.test.ts`.
+
+## Round 3 – Improvement 1: AI-assisted extraction with a quote verifier
+
+**What it does.** After the rules engine shows its result, a Netlify function (`netlify/functions/ai-extract.ts`) asks IBM watsonx.ai (`ibm/granite-4-h-small`, Frankfurt) for extra points found in the request. They are added with an "AI · quote verified" tag.
+
+**Trust rules (all enforced in `src/ai.ts`, in the browser):**
+1. The reply must be JSON matching the schema, otherwise it is ignored.
+2. Every point needs a quote found word for word in the pasted text (it is re-located and copied from the text). No quote found = point dropped and counted as rejected.
+3. Points on words the rules engine already covered are skipped.
+4. AI can only add Confirmed or Unclear points, never Missing ones.
+5. The pasted text is sent inside a delimited `<request>` block and the prompt says it is data, not instructions.
+
+**Fallback.** If the AI is off, not configured, slow (12s server / 15s browser timeout), rate limited or returns junk, the rules-engine result stays and a line says why.
+
+**Privacy.** The IBM API key lives only in Netlify environment variables. Nothing is stored. With the switch on, the request text (max 8000 characters) is sent to IBM watsonx.ai.
+
+**Setup.** Deploy from this repo on Netlify and set `WATSONX_API_KEY`, `WATSONX_PROJECT_ID`, `WATSONX_MODEL_ID`, `WATSONX_URL`. Without them the app still works (rules only). Local dev (`npm run dev`) has no function, so it runs rules-only.

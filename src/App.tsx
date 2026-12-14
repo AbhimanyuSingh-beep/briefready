@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { analyze, PRIORITY_LABEL } from "./analyzer";
+import { enhanceWithAi } from "./aiClient";
 import { applyAnswers, buildBrief, buildChecklist, buildQuestions, copyText, countByStatus, downloadText } from "./exporters";
 import { OptionPicker } from "./components/OptionPicker";
 import type { AnswerSources, Answers, View } from "./exporters";
@@ -163,7 +164,10 @@ function ItemCard({
             {v.title}
           </button>
         </div>
-        <span className="cat-pill">{v.category}</span>
+        <span className="card-pills">
+          {v.source === "ai" && <span className="ai-pill" title="Found by AI. Its quote was checked against your text.">AI · quote verified</span>}
+          <span className="cat-pill">{v.category}</span>
+        </span>
       </div>
 
       {v.quotes.length > 0 && !v.answer && (
@@ -360,6 +364,9 @@ function Editor({
 export default function App() {
   const [input, setInput] = useState("");
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [aiOn, setAiOn] = useState(true);
+  const [aiBusy, setAiBusy] = useState(false);
+  const aiRun = useRef(0);
   const [answers, setAnswers] = useState<Answers>({});
   const [sources, setSources] = useState<AnswerSources>({});
   const [qMode, setQMode] = useState<"choices" | "plain">("choices");
@@ -429,12 +436,27 @@ export default function App() {
     setConfirmedOpen(false);
     setTab("review");
     setPetEvent(null);
-    setAnalysis(analyze(t.slice(0, MAX_CHARS)));
+    const base = analyze(t.slice(0, MAX_CHARS));
+    setAnalysis(base);
+    const myRun = ++aiRun.current;
+    if (!aiOn) {
+      setAiBusy(false);
+      return;
+    }
+    // The rules-engine result is shown at once. AI points are added when (and only if) they arrive and pass verification.
+    setAiBusy(true);
+    enhanceWithAi(base).then((better) => {
+      if (aiRun.current !== myRun) return;
+      setAnalysis(better);
+      setAiBusy(false);
+    });
   };
 
   const run = () => runWithText(input);
 
   const reset = () => {
+    aiRun.current++;
+    setAiBusy(false);
     setAnalysis(null);
     setInput("");
     setAnswers({});
@@ -749,6 +771,10 @@ export default function App() {
                                 ? `Only the first ${MAX_CHARS} characters will be used.`
                                 : `${input.length} characters`}
                             </span>
+                            <label className="ai-toggle" title="When on, the request text is sent to IBM watsonx.ai to find extra points. Every AI point must quote your text word for word, or it is dropped.">
+                              <input type="checkbox" checked={aiOn} onChange={(e) => setAiOn(e.target.checked)} />
+                              AI assist (sends text to IBM watsonx.ai)
+                            </label>
                             <button
                               type="button"
                               className="btn btn-primary"
@@ -815,7 +841,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <p className="privacy">Your text stays in this browser. Nothing is uploaded or stored.</p>
+                <p className="privacy">Nothing is stored. With “AI assist” off, your text stays in this browser. With it on, the text is sent once to IBM watsonx.ai to find extra points.</p>
               </section>
             ) : (
               <section className="results-layout" aria-labelledby="res-h">
@@ -907,6 +933,15 @@ export default function App() {
                     <span className="caption">
                       Quote check: {analysis.quoteCheck.passed} of {analysis.quoteCheck.checked} quoted phrases match your text
                       {analysis.quoteCheck.dropped ? `, ${analysis.quoteCheck.dropped} dropped` : ""}.
+                    </span>
+                    <span className="caption ai-status" role="status" aria-live="polite">
+                      {aiBusy
+                        ? "AI is checking the request… the rules-engine result is already shown."
+                        : analysis.ai?.status === "used"
+                          ? `AI added ${analysis.ai.added} point${analysis.ai.added === 1 ? "" : "s"}${analysis.ai.rejected ? `, rejected ${analysis.ai.rejected} it could not prove from your text` : ""}.`
+                          : analysis.ai?.status === "unavailable"
+                            ? `${analysis.ai.reason ?? "AI unavailable"}. Rules engine used.`
+                            : "AI assist is off. Rules engine only."}
                     </span>
                   </div>
                 </div>

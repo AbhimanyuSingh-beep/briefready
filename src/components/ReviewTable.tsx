@@ -52,6 +52,7 @@ function TableRow({
             aria-label={`Show “${v.title}” in the original request`}
           >
             {v.title}
+            {v.source === "ai" && <span className="ai-pill"> AI</span>}
           </button>
           <span className="row-cat">{v.category}</span>
         </div>

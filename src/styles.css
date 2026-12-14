@@ -2441,3 +2441,11 @@ h1 {
 @media (prefers-reduced-motion: reduce) {
   .picker-chip { transition: none; }
 }
+
+/* AI assist */
+.ai-toggle{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer}
+.ai-toggle input{width:16px;height:16px;accent-color:var(--accent-text)}
+.card-pills{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.ai-pill{font-size:12px;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid var(--border-strong);background:var(--accent-soft);color:var(--accent-text)}
+.ai-status{display:block}
+.start-row{flex-wrap:wrap;gap:12px}

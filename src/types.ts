@@ -34,6 +34,16 @@ export interface Item {
   priority: 1 | 2 | 3;
   /** Which set of concrete options (see picker.ts) fits this unclear or missing point */
   optionKey?: string;
+  /** Where the point came from. Absent or "rules" = rules engine; "ai" = found by the language model (quote verified) */
+  source?: "rules" | "ai";
+}
+
+export interface AiReport {
+  /** used = AI ran and its points were checked; unavailable = fell back to rules only */
+  status: "used" | "unavailable";
+  added: number;
+  rejected: number;
+  reason?: string;
 }
 
 export interface Analysis {
@@ -41,4 +51,5 @@ export interface Analysis {
   projectType: string;
   items: Item[];
   quoteCheck: { checked: number; passed: number; dropped: number };
+  ai?: AiReport;
 }
