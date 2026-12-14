@@ -4,7 +4,7 @@ Paste a vague client request and get a draft brief. BriefReady separates what is
 
 Built for CodeAstra India 2026 (Round 2 build, Round 3 final). No login, no sign-up: open the link, paste a request, press **Analyse request**.
 
-**Live site:** https://votrtexready.netlify.app  ·  **Repository:** https://github.com/AbhimanyuSingh-beep/briefready
+**Live site:** https://vortexted.netlify.app  ·  **Repository:** https://github.com/AbhimanyuSingh-beep/briefready
 
 ## The one rule
 
@@ -29,7 +29,7 @@ Built for CodeAstra India 2026 (Round 2 build, Round 3 final). No login, no sign
 - **Deliverables:** website, online store, app, web app, logo / branding, graphic design, video, chatbot, API / automation, report, content writing. Page counts and named pages.
 - **Features:** contact form, login, payments, cart, blog, search, booking, gallery, dark mode, and more.
 - **Dates and timeframes:** "by 20 December", "within 3 weeks", "before the new year". Relative dates are marked so an exact date is agreed.
-- **Budget:** amounts such as `₹25,000`, `$500`, `5k dollars`.
+- **Budget:** amounts such as `₹25,000`, `$500`, `5k dollars`. A bare amount like "budget is 200" is confirmed and the currency is asked about, never guessed.
 - **Responsibilities:** "I'll send the photos and text", "we already have the logo", "content will be provided".
 - **Constraints:** technology, device platform, language, colours, links.
 - **Vague wording:** modern, simple, clean, professional, fast, ASAP, cheap, scalable, "etc.", "a few", and more.
@@ -107,7 +107,7 @@ Without them the app still works with the rules engine only. Open the link in a 
 
 ## Testing
 
-- `npm test` runs the Vitest suites: analyzer (28), picker (29), AI trust layer and server function with mocked IBM calls (20), reply parser (32), versions (19), session storage (8). 136 tests in total at the time of writing.
+- `npm test` runs the Vitest suites: analyzer (32), picker (29), AI trust layer and server function with mocked IBM calls (20), reply parser (32), versions (19), session storage (8). 140 tests in total at the time of writing.
 - Browser checks run against the production build: paste, analyse, pick an option, paste a reply, review, apply, view and restore versions, refresh, mobile width (390 px), AI failure and AI off.
 - Robustness checks: empty and one-word input, double click, very long text (capped at 8,000 characters), Hindi text, emoji and HTML in the request, corrupt saved session.
 
