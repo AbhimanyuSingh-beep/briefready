@@ -1,0 +1,1060 @@
+From 37170d1ef43c54776a0b8b2cee9497a25b0d7f32 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 10:00:46 -0800
+Subject: [PATCH] Add vague-word picker: concrete options for unclear points
+ and multiple-choice client questions
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YE61WgG2LebFLZGiHHywvS
+---
+ README.md                       |   4 +
+ src/App.tsx                     |  87 ++++++++++++++---
+ src/analyzer.ts                 |  45 ++++++---
+ src/components/OptionPicker.tsx |  47 +++++++++
+ src/components/ReviewTable.tsx  |  26 ++++-
+ src/exporters.ts                |  73 +++++++++++---
+ src/picker.test.ts              | 123 ++++++++++++++++++++++++
+ src/picker.ts                   | 165 ++++++++++++++++++++++++++++++++
+ src/styles.css                  |  81 ++++++++++++++++
+ src/types.ts                    |   2 +
+ 10 files changed, 609 insertions(+), 44 deletions(-)
+ create mode 100644 src/components/OptionPicker.tsx
+ create mode 100644 src/picker.test.ts
+ create mode 100644 src/picker.ts
+
+diff --git a/README.md b/README.md
+index 2035914..6e9d78d 100644
+--- a/README.md
++++ b/README.md
+@@ -95,3 +95,7 @@ After deploying, open the link in a private window to check it loads without sig
+ 1. **AI-assisted extraction with a quote verifier.** Use a language model to catch points the rules miss, and keep only results whose quotes are verified in the original text.
+ 2. **Vague-word picker.** Turn "quickly" or "modern" into concrete options the client can choose from, so questions ask for a decision, not an essay.
+ 3. **Answer merge.** Paste the client's reply and have Unclear and Missing points update automatically, with a version history of the brief.
++
++## Round 3 – Improvement 2: Vague-word picker
++
++Every Unclear point and common Missing decision (deadline, budget, pages, content owner, …) now offers concrete options as one-click chips (for example "quickly" → 48 hours / 1 week / 1 month / a date). Picking one marks the point "Confirmed by you" and the brief says it was *chosen by you from the options*, never quoted from the request. The Questions tab can generate a multiple-choice message for the client ("1b 2a 3 …") or the plain version. Covered by `src/picker.test.ts`.
+diff --git a/src/App.tsx b/src/App.tsx
+index ce433f2..1936c48 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1,7 +1,8 @@
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import { analyze, PRIORITY_LABEL } from "./analyzer";
+ import { applyAnswers, buildBrief, buildChecklist, buildQuestions, copyText, countByStatus, downloadText } from "./exporters";
+-import type { Answers, View } from "./exporters";
++import { OptionPicker } from "./components/OptionPicker";
++import type { AnswerSources, Answers, View } from "./exporters";
+ import { SAMPLES } from "./samples";
+ import type { Analysis, Status } from "./types";
+ import { BriefPet, type PetMood } from "./components/BriefPet";
+@@ -139,7 +140,7 @@ function ItemCard({
+   v: View;
+   active: boolean;
+   onPick: () => void;
+-  onAnswer: (id: string, value: string) => void;
++  onAnswer: (id: string, value: string, source?: "typed" | "option") => void;
+ }) {
+   const [draft, setDraft] = useState(v.answer ?? "");
+   const [open, setOpen] = useState(false);
+@@ -191,6 +192,25 @@ function ItemCard({
+         </p>
+       )}
+ 
++      {canAnswer && (
++        <OptionPicker
++          v={v}
++          onChoose={(label) => {
++            onAnswer(v.id, label, "option");
++            setDraft(label);
++            setOpen(false);
++          }}
++          onNeedValue={(label) => {
++            setDraft(`${label}: `);
++            setOpen(true);
++          }}
++          onOther={() => {
++            setDraft(v.answer ?? "");
++            setOpen(true);
++          }}
++        />
++      )}
++
+       {canAnswer && (
+         <div className="answer-box">
+           {!open && !v.answer && (
+@@ -341,6 +361,8 @@ export default function App() {
+   const [input, setInput] = useState("");
+   const [analysis, setAnalysis] = useState<Analysis | null>(null);
+   const [answers, setAnswers] = useState<Answers>({});
++  const [sources, setSources] = useState<AnswerSources>({});
++  const [qMode, setQMode] = useState<"choices" | "plain">("choices");
+   const [tab, setTab] = useState<Tab>("review");
+   const [viewMode, setViewMode] = useState<ViewMode>("cards");
+   const [showCharts, setShowCharts] = useState(true);
+@@ -377,7 +399,7 @@ export default function App() {
+     return () => window.removeEventListener("keydown", onKey);
+   }, []);
+ 
+-  const views = useMemo(() => (analysis ? applyAnswers(analysis, answers) : []), [analysis, answers]);
++  const views = useMemo(() => (analysis ? applyAnswers(analysis, answers, sources) : []), [analysis, answers, sources]);
+   const counts = countByStatus(views);
+   const generated = useMemo(
+     () =>
+@@ -385,10 +407,10 @@ export default function App() {
+         ? {
+             brief: buildBrief(analysis, views),
+             checklist: buildChecklist(analysis, views),
+-            questions: buildQuestions(views),
++            questions: buildQuestions(views, qMode),
+           }
+         : { brief: "", checklist: "", questions: "" },
+-    [analysis, views],
++    [analysis, views, qMode],
+   );
+ 
+   useEffect(() => {
+@@ -399,6 +421,7 @@ export default function App() {
+     const t = raw.trim();
+     if (t.length < 5) return;
+     setAnswers({});
++    setSources({});
+     setEdits({ brief: null, checklist: null, questions: null });
+     setActiveId(null);
+     setFilter("all");
+@@ -415,6 +438,7 @@ export default function App() {
+     setAnalysis(null);
+     setInput("");
+     setAnswers({});
++    setSources({});
+     setQuery("");
+     setConfirmedOpen(false);
+     setFilter("all");
+@@ -442,7 +466,7 @@ export default function App() {
+     );
+   };
+ 
+-  const setAnswer = (id: string, value: string) => {
++  const setAnswer = (id: string, value: string, source: "typed" | "option" = "typed") => {
+     const target = views.find((v) => v.id === id);
+     setAnswers((a) => {
+       const n = { ...a };
+@@ -450,6 +474,12 @@ export default function App() {
+       else delete n[id];
+       return n;
+     });
++    setSources((m) => {
++      const n = { ...m };
++      if (value.trim()) n[id] = source;
++      else delete n[id];
++      return n;
++    });
+     if (value.trim()) {
+       setConfirmedOpen(true);
+       setActiveId(id);
+@@ -1118,14 +1148,43 @@ export default function App() {
+                       )}
+ 
+                       {tab === "questions" && (
+-                        <Editor
+-                          label="questions"
+-                          filename="questions.md"
+-                          generated={generated.questions}
+-                          value={edits.questions ?? generated.questions}
+-                          onChange={(v) => setEdits((e) => ({ ...e, questions: v }))}
+-                          onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
+-                        />
++                        <>
++                          <div className="q-mode" role="group" aria-label="Question format">
++                            <button
++                              type="button"
++                              className={`q-mode-btn${qMode === "choices" ? " is-on" : ""}`}
++                              aria-pressed={qMode === "choices"}
++                              onClick={() => {
++                                setQMode("choices");
++                                setEdits((e) => ({ ...e, questions: null }));
++                              }}
++                            >
++                              Multiple choice
++                            </button>
++                            <button
++                              type="button"
++                              className={`q-mode-btn${qMode === "plain" ? " is-on" : ""}`}
++                              aria-pressed={qMode === "plain"}
++                              onClick={() => {
++                                setQMode("plain");
++                                setEdits((e) => ({ ...e, questions: null }));
++                              }}
++                            >
++                              Plain questions
++                            </button>
++                            <span className="muted q-mode-hint">
++                              Multiple choice lets the client reply with just a number and letter. Switching resets your edits to this tab.
++                            </span>
++                          </div>
++                          <Editor
++                            label="questions"
++                            filename="questions.md"
++                            generated={generated.questions}
++                            value={edits.questions ?? generated.questions}
++                            onChange={(v) => setEdits((e) => ({ ...e, questions: v }))}
++                            onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
++                          />
++                        </>
+                       )}
+                     </div>
+                   </div>
+diff --git a/src/analyzer.ts b/src/analyzer.ts
+index 90f6643..3eff7b3 100644
+--- a/src/analyzer.ts
++++ b/src/analyzer.ts
+@@ -141,6 +141,8 @@ const CONTENT_WORDS = /\b(?:content|text|copy|images?|photos?|logo|assets?|mater
+ interface Vague {
+   re: RegExp;
+   group: string;
++  /** Option set used by the vague-word picker (see picker.ts) */
++  key: string;
+   why: string;
+   q: string;
+   p: 1 | 2 | 3;
+@@ -163,6 +165,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:asap|as soon as possible|urgent(?:ly)?|quick(?:ly)?(?!\s+(?:call|question|chat|meeting|note|word|look|favou?r))|soon|immediately|right away|rush(?:ed)?|fast turnaround|tight deadline|last[- ]minute|in a hurry|at the earliest)\b/i,
+     group: "timeline",
++    key: "timeline",
+     why: "Urgency words do not give a date. Two people can read them as two days or two months.",
+     q: 'You said "%t": what exact date do you need this by?',
+     p: 1,
+@@ -171,6 +174,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:cheap(?:er|est)?|affordable|low[- ]cost|budget[- ]friendly|low budget|inexpensive|reasonable (?:price|rate|cost)|not (?:too )?expensive|within (?:my )?budget|small budget|tight budget)\b/i,
+     group: "budget",
++    key: "budget",
+     why: "A price word is not a budget. It does not say how much can be spent.",
+     q: 'You said "%t": what budget or price range do you have in mind?',
+     p: 1,
+@@ -179,6 +183,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\bmodern\b/i,
+     group: "style",
++    key: "modern",
+     why: "A style word with no reference. People picture very different things.",
+     q: 'You said "%t": can you share 2 or 3 examples you like and say what you like about them?',
+     p: 2,
+@@ -186,6 +191,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:simple|minimal(?:ist)?|clean|basic)\b/i,
+     group: "style",
++    key: "simple",
+     why: "Could mean few features, few colours or an easy interface.",
+     q: 'By "%t", do you mean fewer features, a plain look, or easy to use? Any examples?',
+     p: 2,
+@@ -193,6 +199,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:beautiful|attractive|nice(?:[- ]looking)?|good[- ]looking|stunning|eye[- ]catching|sleek|elegant|cool|creative|unique|catchy|amazing|awesome|impressive)\b/i,
+     group: "style",
++    key: "taste",
+     why: "A taste word. It cannot be checked against anything.",
+     q: 'What does "%t" look like to you? A link or a sample helps.',
+     p: 2,
+@@ -200,6 +207,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:professional|high[- ]quality|premium|top[- ]notch|best|world[- ]class|polished)\b/i,
+     group: "quality",
++    key: "quality",
+     why: "A quality word with no standard to measure it against.",
+     q: 'What would make it feel "%t" to you (examples, standards or a comparison)?',
+     p: 3,
+@@ -207,6 +215,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:user[- ]friendly|easy[- ]to[- ]use|easy to use|intuitive|seamless|smooth|easy)\b/i,
+     group: "usability",
++    key: "usability",
+     why: "Ease of use depends on who is using it and for what.",
+     q: 'What should be "%t", and for whom? For example: "a first-time visitor can order in under 2 minutes".',
+     p: 3,
+@@ -214,6 +223,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:fast(?:er)?(?: loading)?|high[- ]performance|lightweight|snappy)\b/i,
+     group: "performance",
++    key: "performance",
+     why: "Speed has no number. It could mean quick delivery or a quick-loading product.",
+     q: 'Does "%t" mean fast delivery of the work or fast loading of the product? Is there a target?',
+     p: 2,
+@@ -221,6 +231,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:scalable|scalability|robust|secure|safe|reliable|future[- ]proof|enterprise[- ]grade)\b/i,
+     group: "quality",
++    key: "secure",
+     why: "No target is given: how many users, what must be protected, which standard.",
+     q: 'What does "%t" mean here: how many users, what data must be protected, or which standards?',
+     p: 3,
+@@ -228,6 +239,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:etc\b\.?|and so on|and more|and stuff|and things|whatever (?:else )?(?:is )?needed|anything else|and all that|and other things|you know)\b|\bwhatever\b|\bsomething (?:like|similar)\b|\bstuff\b/i,
+     group: "scope",
++    key: "scope",
+     why: "Open-ended wording. The scope has no edge, so it can keep growing.",
+     q: 'You wrote "%t": can you list everything that is included so we agree on the scope?',
+     p: 1,
+@@ -235,6 +247,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\bunlimited (?:revisions?|changes|edits)\b/i,
+     group: "revisions",
++    key: "revisions",
+     why: '"Unlimited" is not a number and can turn into endless rework.',
+     q: "How many rounds of revisions should be included?",
+     p: 2,
+@@ -243,6 +256,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:free (?:test|trial|sample) (?:task|project|work)|unpaid (?:test|trial)|pay (?:you )?(?:later|after)|exposure|equity only)\b/i,
+     group: "risk",
++    key: "risk",
+     why: "A payment or risk term worth discussing before any work starts.",
+     q: 'You mentioned "%t": what is the payment arrangement, and is any trial work paid?',
+     p: 1,
+@@ -251,6 +265,7 @@ const VAGUE: Vague[] = [
+   {
+     re: /\b(?:a few|few|some|several|many|a couple of|a lot of|lots of|multiple|numerous|a bunch of)\s+\w+/i,
+     group: "quantity",
++    key: "quantity",
+     why: "An amount without a number.",
+     q: 'You wrote "%t": what exact number do you need?',
+     p: 1,
+@@ -396,8 +411,8 @@ export function analyze(text: string): Analysis {
+   };
+   const confirmed = (category: Category, title: string, quote: Quote, value?: string, detail = "Stated in the request.") =>
+     add({ status: "confirmed", category, title, value, detail, quotes: [quote] });
+-  const missing = (category: Category, title: string, detail: string, question: string, priority: 1 | 2 | 3) =>
+-    add({ status: "missing", category, title, detail, quotes: [], question, priority });
++  const missing = (category: Category, title: string, detail: string, question: string, priority: 1 | 2 | 3, optionKey?: string) =>
++    add({ status: "missing", category, title, detail, quotes: [], question, priority, optionKey });
+ 
+   // 1. Deliverables
+   const typesFound: string[] = [];
+@@ -431,7 +446,7 @@ export function analyze(text: string): Analysis {
+       add({
+         status: "unclear", category: "Wording", title: `“${q.text}” (amount)`, quotes: [q],
+         detail: "An amount of pages without a number.",
+-        question: `You wrote "${q.text}": how many pages do you need, and which ones?`, priority: 1,
++        question: `You wrote "${q.text}": how many pages do you need, and which ones?`, priority: 1, optionKey: "pages",
+       });
+       pagesState = "unclear";
+     }
+@@ -515,7 +530,7 @@ export function analyze(text: string): Analysis {
+       add({
+         status: "unclear", category: v.category ?? "Wording",
+         title: `“${q.text}” (${GROUP_LABEL[v.group] ?? v.group})`, quotes: [q],
+-        detail: v.why, question: v.q.replace("%t", q.text), priority: v.p,
++        detail: v.why, question: v.q.replace("%t", q.text), priority: v.p, optionKey: v.key,
+       });
+     }
+   }
+@@ -527,7 +542,7 @@ export function analyze(text: string): Analysis {
+     add({
+       status: "unclear", category: "Wording", title: `“${q.text}” (reference)`, quotes: [q],
+       detail: "A reference to something existing. It does not say which parts to copy and which to change.",
+-      question: `You mentioned "${q.text}": which parts (look, features, flow) do you want, and what should be different?`, priority: 1,
++      question: `You mentioned "${q.text}": which parts (look, features, flow) do you want, and what should be different?`, priority: 1, optionKey: "reference",
+     });
+   }
+ 
+@@ -537,15 +552,15 @@ export function analyze(text: string): Analysis {
+   }
+   // deadline
+   if (!hasDate && !unclearGroups.has("timeline")) {
+-    missing("Timeline", "Deadline", "No date or timeframe was given.", "What date do you need this by, and are there milestones before then?", 1);
++    missing("Timeline", "Deadline", "No date or timeframe was given.", "What date do you need this by, and are there milestones before then?", 1, "timeline");
+   }
+   // budget
+   if (!hasBudget && !unclearGroups.has("budget")) {
+-    missing("Budget", "Budget", "No budget or price was given.", "What is your budget or price range for this work?", 1);
++    missing("Budget", "Budget", "No budget or price was given.", "What is your budget or price range for this work?", 1, "budget");
+   }
+   // pages
+   if (typesFound.some((t) => t === "Website" || t === "Online store") && pagesState === "none") {
+-    missing("Deliverable", "Number of pages", "The request does not say how many pages or which ones.", "How many pages do you need, and which ones (for example home, about, contact)?", 1);
++    missing("Deliverable", "Number of pages", "The request does not say how many pages or which ones.", "How many pages do you need, and which ones (for example home, about, contact)?", 1, "pages");
+   }
+   // features
+   if (typesFound.some((t) => APPS.includes(t)) && featureCount === 0) {
+@@ -554,7 +569,7 @@ export function analyze(text: string): Analysis {
+   // content and assets
+   const needsContent = typesFound.some((t) => !["Chatbot / AI", "API / automation"].includes(t));
+   if (needsContent && !contentOwned) {
+-    missing("Responsibility", "Who provides content and assets", "Nobody was named for text, images, logo or other material.", "Who will provide the text, images, logo and other material, and by when?", 1);
++    missing("Responsibility", "Who provides content and assets", "Nobody was named for text, images, logo or other material.", "Who will provide the text, images, logo and other material, and by when?", 1, "content");
+   }
+   // type-specific and common specs
+   const wanted = new Set(typesFound);
+@@ -566,7 +581,7 @@ export function analyze(text: string): Analysis {
+       const q = quoteOf(text, m);
+       if (q.text && !isTaken(q)) confirmed(s.category, s.title, q, q.text);
+     } else if (!(s.unclearGroup && unclearGroups.has(s.unclearGroup))) {
+-      missing(s.category, s.title, "The request does not settle this.", s.q, s.p);
++      missing(s.category, s.title, "The request does not settle this.", s.q, s.p, `spec:${s.key}`);
+     }
+   }
+ 
+@@ -578,7 +593,7 @@ export function analyze(text: string): Analysis {
+   }
+ 
+   // 11. Conflicting wording
+-  const pair = (a: RegExp, b: RegExp, why: string, question: string) => {
++  const pair = (a: RegExp, b: RegExp, why: string, question: string, optionKey: string) => {
+     const ma = allMatches(a, text)[0];
+     const mb = allMatches(b, text)[0];
+     if (!ma || !mb) return;
+@@ -586,20 +601,20 @@ export function analyze(text: string): Analysis {
+     const qb = quoteOf(text, mb);
+     add({
+       status: "unclear", category: "Decision", title: `Possible conflict: “${qa.text}” and “${qb.text}”`,
+-      quotes: [qa, qb], detail: why, question, priority: 1,
++      quotes: [qa, qb], detail: why, question, priority: 1, optionKey,
+     });
+   };
+   pair(/\b(?:simple|minimal(?:ist)?|basic)\b/i, /\b(?:enterprise|advanced|full[- ]featured|complex|everything)\b/i,
+-    "These two pull in opposite directions.", "You asked for something simple and also something advanced. Which matters more, and what can wait?");
++    "These two pull in opposite directions.", "You asked for something simple and also something advanced. Which matters more, and what can wait?", "conflict-simple");
+   pair(/\b(?:cheap|low[- ]cost|affordable|low budget)\b/i, /\b(?:premium|high[- ]end|luxury|top[- ]notch|world[- ]class)\b/i,
+-    "A low price and a premium result are rarely both possible.", "You mentioned a low price and a premium result. What is the budget, and what is the priority?");
++    "A low price and a premium result are rarely both possible.", "You mentioned a low price and a premium result. What is the budget, and what is the priority?", "conflict-price");
+   if (unclearGroups.has("timeline") && (featureCount >= 4 || (pn && (numOf(pn[1]) ?? 0) >= 8))) {
+     const u = items.find((i) => i.status === "unclear" && i.title.includes("(timing)"));
+     if (u) {
+       add({
+         status: "unclear", category: "Decision", title: "Tight timing against a large scope", quotes: [...u.quotes],
+         detail: "Urgent timing is asked for, and the request also lists many features or pages.",
+-        question: "Given the number of features, which ones must be ready first, and which can come later?", priority: 1,
++        question: "Given the number of features, which ones must be ready first, and which can come later?", priority: 1, optionKey: "conflict-timing",
+       });
+     }
+   }
+diff --git a/src/components/OptionPicker.tsx b/src/components/OptionPicker.tsx
+new file mode 100644
+index 0000000..9ab830b
+--- /dev/null
++++ b/src/components/OptionPicker.tsx
+@@ -0,0 +1,47 @@
++import { pickerFor } from "../picker";
++import type { View } from "../exporters";
++
++interface OptionPickerProps {
++  v: View;
++  /** Called when the user picks a ready-made option */
++  onChoose: (label: string) => void;
++  /** Called for options that still need a value, such as a date or an amount */
++  onNeedValue: (label: string) => void;
++  /** Called for "Something else" */
++  onOther: () => void;
++}
++
++/**
++ * Vague-word picker: concrete options for an Unclear or Missing point.
++ * One click settles the point; the choice is labelled "chosen by you".
++ */
++export function OptionPicker({ v, onChoose, onNeedValue, onOther }: OptionPickerProps) {
++  const set = pickerFor(v);
++  if (!set) return null;
++  const current = v.answer ?? "";
++  return (
++    <div className="picker" role="group" aria-label={`Pick an option for ${v.title}`}>
++      <span className="picker-label">Pick one:</span>
++      <div className="picker-chips">
++        {set.options.map((opt) => {
++          const selected = current === opt.label || current.startsWith(`${opt.label}: `);
++          return (
++            <button
++              key={opt.label}
++              type="button"
++              className={`picker-chip${selected ? " is-selected" : ""}`}
++              aria-pressed={selected}
++              onClick={() => (opt.needsValue ? onNeedValue(opt.label) : onChoose(opt.label))}
++            >
++              {opt.label}
++              {opt.needsValue ? "…" : ""}
++            </button>
++          );
++        })}
++        <button type="button" className="picker-chip picker-other" onClick={onOther}>
++          Something else…
++        </button>
++      </div>
++    </div>
++  );
++}
+diff --git a/src/components/ReviewTable.tsx b/src/components/ReviewTable.tsx
+index 10be8a8..1767cfa 100644
+--- a/src/components/ReviewTable.tsx
++++ b/src/components/ReviewTable.tsx
+@@ -1,6 +1,7 @@
+ import { useState } from "react";
+ import { PRIORITY_LABEL } from "../analyzer";
+ import type { View } from "../exporters";
++import { OptionPicker } from "./OptionPicker";
+ import type { Status } from "../types";
+ 
+ interface ReviewTableProps {
+@@ -8,7 +9,7 @@ interface ReviewTableProps {
+   activeId: string | null;
+   statusInfo: Record<Status, { label: string; icon: string; blurb: string }>;
+   onPick: (id: string) => void;
+-  onAnswer: (id: string, value: string) => void;
++  onAnswer: (id: string, value: string, source?: "typed" | "option") => void;
+ }
+ 
+ function TableRow({
+@@ -22,7 +23,7 @@ function TableRow({
+   active: boolean;
+   statusInfo: Record<Status, { label: string; icon: string; blurb: string }>;
+   onPick: () => void;
+-  onAnswer: (id: string, value: string) => void;
++  onAnswer: (id: string, value: string, source?: "typed" | "option") => void;
+ }) {
+   const [open, setOpen] = useState(false);
+   const [draft, setDraft] = useState(v.answer ?? "");
+@@ -98,6 +99,27 @@ function TableRow({
+         </div>
+       </div>
+ 
++      {canAnswer && (
++        <div className="row-picker">
++          <OptionPicker
++            v={v}
++            onChoose={(label) => {
++              onAnswer(v.id, label, "option");
++              setDraft(label);
++              setOpen(false);
++            }}
++            onNeedValue={(label) => {
++              setDraft(`${label}: `);
++              setOpen(true);
++            }}
++            onOther={() => {
++              setDraft(v.answer ?? "");
++              setOpen(true);
++            }}
++          />
++        </div>
++      )}
++
+       {open && canAnswer && (
+         <form
+           className="row-editor"
+diff --git a/src/exporters.ts b/src/exporters.ts
+index 233b9c1..d962ee3 100644
+--- a/src/exporters.ts
++++ b/src/exporters.ts
+@@ -1,17 +1,27 @@
+ import type { Analysis, Category, Item, Status } from "./types";
+ import { PRIORITY_LABEL } from "./analyzer";
++import { letterFor, pickerFor, pickerQuestion } from "./picker";
++import type { PickerOption } from "./picker";
+ 
+ export type Answers = Record<string, string>;
++/** Where an answer came from: typed by the user, or picked from the option chips */
++export type AnswerSources = Record<string, "typed" | "option">;
+ export interface View extends Item {
+   /** Effective status: an answer added by the user counts as confirmed */
+   eff: Status;
+   answer?: string;
++  answerSource?: "typed" | "option";
+ }
+ 
+-export function applyAnswers(a: Analysis, answers: Answers): View[] {
++export function applyAnswers(a: Analysis, answers: Answers, sources: AnswerSources = {}): View[] {
+   return a.items.map((i) => {
+     const answer = answers[i.id]?.trim();
+-    return { ...i, eff: answer ? "confirmed" : i.status, answer: answer || undefined };
++    return {
++      ...i,
++      eff: answer ? "confirmed" : i.status,
++      answer: answer || undefined,
++      answerSource: answer ? sources[i.id] ?? "typed" : undefined,
++    };
+   });
+ }
+ 
+@@ -35,7 +45,10 @@ const TBC = "To be confirmed";
+ const order: Record<Status, number> = { confirmed: 0, unclear: 1, missing: 2 };
+ 
+ function line(v: View): string {
+-  if (v.answer) return `- ${v.title}: ${v.answer} (added by you, not from the original request)`;
++  if (v.answer) {
++    const how = v.answerSource === "option" ? "chosen by you from the options" : "added by you";
++    return `- ${v.title}: ${v.answer} (${how}, not from the original request)`;
++  }
+   const q = v.quotes.map((x) => `“${x.text}”`).join(" and ");
+   if (v.eff === "confirmed") {
+     const value = v.value && !q.includes(v.value) ? `: ${v.value}` : "";
+@@ -84,21 +97,55 @@ export function buildChecklist(a: Analysis, views: View[]): string {
+   return out.join("\n") + "\n";
+ }
+ 
+-export function buildQuestions(views: View[]): string {
++export interface QuestionEntry {
++  /** Number shown to the client (1, 2, 3 ...) */
++  n: number;
++  itemId: string;
++  priority: 1 | 2 | 3;
++  /** The question text */
++  text: string;
++  /** Concrete options the client can choose from, when the point has them */
++  options: PickerOption[] | null;
++}
++
++/** The numbered questions for every point that is still open. */
++export function questionEntries(views: View[], mode: "choices" | "plain" = "choices"): QuestionEntry[] {
+   const open = views.filter((v) => v.eff !== "confirmed" && v.question);
+-  if (!open.length) return "Nothing left to ask. Every point is confirmed.\n";
+   const seen = new Set<string>();
+-  const out: string[] = ["Hi! Thanks for your request. Before I start, could you help me with a few quick questions?", ""];
++  const out: QuestionEntry[] = [];
+   let n = 1;
+   for (const p of [1, 2, 3] as const) {
+-    const group = open.filter((v) => v.priority === p && !seen.has(v.question!));
+-    if (!group.length) continue;
+-    out.push(`${PRIORITY_LABEL[p]}:`);
+-    for (const v of group) {
+-      seen.add(v.question!);
+-      out.push(`${n++}. ${v.question}`);
++    for (const v of open.filter((x) => x.priority === p)) {
++      const set = mode === "choices" ? pickerFor(v) : null;
++      const text = set ? pickerQuestion(v, set) : v.question!;
++      if (seen.has(text)) continue;
++      seen.add(text);
++      out.push({ n: n++, itemId: v.id, priority: p, text, options: set ? set.options : null });
+     }
+-    out.push("");
++  }
++  return out;
++}
++
++export function buildQuestions(views: View[], mode: "choices" | "plain" = "choices"): string {
++  const entries = questionEntries(views, mode);
++  if (!entries.length) return "Nothing left to ask. Every point is confirmed.\n";
++  const out: string[] = ["Hi! Thanks for your request. Before I start, could you help me with a few quick questions?", ""];
++  let last = 0;
++  for (const e of entries) {
++    if (e.priority !== last) {
++      if (last) out.push("");
++      out.push(`${PRIORITY_LABEL[e.priority]}:`);
++      last = e.priority;
++    }
++    out.push(`${e.n}. ${e.text}`);
++    if (e.options) {
++      e.options.forEach((opt, i) => out.push(`   ${letterFor(i)}) ${opt.label}${opt.needsValue ? ": ____" : ""}`));
++      out.push(`   ${letterFor(e.options.length)}) Something else: ____`);
++    }
++  }
++  out.push("");
++  if (entries.some((e) => e.options)) {
++    out.push("To save time, you can reply with just the number and letter, for example: 1b 2a. If you pick a choice with a blank, add your answer after it, for example: 3e 15 Dec.");
+   }
+   out.push("Thanks! Once I have these answers I can confirm the scope and timeline.");
+   return out.join("\n") + "\n";
+diff --git a/src/picker.test.ts b/src/picker.test.ts
+new file mode 100644
+index 0000000..5c6e4ca
+--- /dev/null
++++ b/src/picker.test.ts
+@@ -0,0 +1,123 @@
++import { describe, expect, it } from "vitest";
++import { analyze } from "./analyzer";
++import { applyAnswers, buildBrief, buildQuestions, questionEntries } from "./exporters";
++import { OPTION_SETS, pickerFor } from "./picker";
++
++const PROBES = [
++  "Build a website ASAP.",
++  "I want a cheap website.",
++  "A modern website please.",
++  "A simple, clean website.",
++  "I want a beautiful website.",
++  "It must look professional and premium.",
++  "It should be user-friendly.",
++  "Make it fast.",
++  "It has to be secure and scalable.",
++  "A website with login, payments, etc.",
++  "Unlimited revisions please.",
++  "I will pay you later.",
++  "A few pages for my shop.",
++  "I need some images designed.",
++  "Make a site like Airbnb.",
++  "I want something simple but with advanced features.",
++  "I want a cheap but premium website.",
++  "Urgent: website with login, payments, blog, search, gallery and booking.",
++];
++
++describe("vague-word picker: every unclear point has concrete options", () => {
++  for (const text of PROBES) {
++    it(`options for: ${text}`, () => {
++      const a = analyze(text);
++      const unclear = a.items.filter((i) => i.status === "unclear");
++      expect(unclear.length, "probe should produce an unclear point").toBeGreaterThan(0);
++      for (const item of unclear) {
++        const set = pickerFor(item);
++        expect(set, `no options for "${item.title}" (${item.optionKey})`).not.toBeNull();
++        expect(set!.options.length).toBeGreaterThanOrEqual(2);
++      }
++    });
++  }
++
++  it("option labels are short and unique inside each set", () => {
++    for (const [key, set] of Object.entries(OPTION_SETS)) {
++      const labels = set.options.map((o) => o.label);
++      expect(new Set(labels).size, key).toBe(labels.length);
++      for (const l of labels) expect(l.length, `${key}: ${l}`).toBeLessThanOrEqual(60);
++      expect(set.options.length, key).toBeLessThanOrEqual(5);
++    }
++  });
++
++  it("common missing decisions also get options (deadline, budget, pages, content)", () => {
++    const a = analyze("Build a website.");
++    for (const title of ["Deadline", "Budget", "Number of pages", "Who provides content and assets"]) {
++      const item = a.items.find((i) => i.status === "missing" && i.title === title);
++      expect(item, title).toBeTruthy();
++      expect(pickerFor(item!), title).not.toBeNull();
++    }
++  });
++
++  it("confirmed points never offer options", () => {
++    const a = analyze("Build a website with a contact form by 20 December.");
++    for (const i of a.items.filter((x) => x.status === "confirmed")) expect(pickerFor(i)).toBeNull();
++  });
++});
++
++describe("picking an option", () => {
++  const a = analyze("Build a modern website quickly.");
++  const quickly = a.items.find((i) => i.title.includes("quickly"))!;
++
++  it("settles the point and labels it as chosen by the user", () => {
++    const views = applyAnswers(a, { [quickly.id]: "Within 1 week" }, { [quickly.id]: "option" });
++    const v = views.find((x) => x.id === quickly.id)!;
++    expect(v.eff).toBe("confirmed");
++    expect(v.answerSource).toBe("option");
++    const brief = buildBrief(a, views);
++    expect(brief).toContain("Within 1 week (chosen by you from the options, not from the original request)");
++  });
++
++  it("removes the settled point from the client questions", () => {
++    const before = buildQuestions(applyAnswers(a, {}));
++    const after = buildQuestions(applyAnswers(a, { [quickly.id]: "Within 1 week" }, { [quickly.id]: "option" }));
++    expect(before).toContain("quickly");
++    expect(after).not.toContain("You said “quickly”");
++  });
++
++  it("a typed answer keeps the 'added by you' wording", () => {
++    const views = applyAnswers(a, { [quickly.id]: "By 20 Dec" });
++    expect(buildBrief(a, views)).toContain("By 20 Dec (added by you, not from the original request)");
++  });
++});
++
++describe("multiple-choice client message", () => {
++  const views = applyAnswers(analyze("Build a modern website quickly."), {});
++  const text = buildQuestions(views, "choices");
++
++  it("lists lettered options and a 'something else' choice", () => {
++    expect(text).toContain("You said “quickly”: when do you need it by?");
++    expect(text).toContain("a) Within 48 hours");
++    expect(text).toContain("b) Within 1 week");
++    expect(text).toMatch(/e\) A specific date: ____/);
++    expect(text).toMatch(/f\) Something else: ____/);
++  });
++
++  it("explains the short reply format", () => {
++    expect(text).toContain("reply with just the number and letter");
++  });
++
++  it("numbers questions 1..N without gaps, and entries match the text", () => {
++    const entries = questionEntries(views, "choices");
++    expect(entries.map((e) => e.n)).toEqual(entries.map((_, i) => i + 1));
++    for (const e of entries) expect(text).toContain(`${e.n}. ${e.text}`);
++  });
++
++  it("plain mode has no lettered options", () => {
++    const plain = buildQuestions(views, "plain");
++    expect(plain).not.toMatch(/^\s+a\) /m);
++    expect(plain).not.toContain("reply with just the number and letter");
++  });
++
++  it("asks a question only once", () => {
++    const texts = questionEntries(views).map((e) => e.text);
++    expect(new Set(texts).size).toBe(texts.length);
++  });
++});
+diff --git a/src/picker.ts b/src/picker.ts
+new file mode 100644
+index 0000000..a1d33ea
+--- /dev/null
++++ b/src/picker.ts
+@@ -0,0 +1,165 @@
++import type { Item } from "./types";
++
++/**
++ * Vague-word picker.
++ *
++ * Every Unclear point (and many Missing points) can be settled by choosing one
++ * of a few concrete options instead of writing an essay. The same options are
++ * used in two places:
++ *  - the review cards, where the user clicks an option to settle a point, and
++ *  - the client message, where the question is sent as a lettered
++ *    multiple-choice question ("1) ... a) ... b) ...") that the client can
++ *    answer in a few characters.
++ */
++
++export interface PickerOption {
++  /** Short, concrete choice shown on a chip and in the client message */
++  label: string;
++  /** True when the choice still needs a value, such as a date or an amount */
++  needsValue?: boolean;
++}
++
++export interface PickerSet {
++  /** The question, written to follow "You said “word”:" (or stand alone) */
++  q: string;
++  options: PickerOption[];
++}
++
++const o = (label: string, needsValue = false): PickerOption => (needsValue ? { label, needsValue } : { label });
++
++const LOOKS = ["Minimal and light", "Bold and colourful", "Dark and techy"];
++const PAGES = ["1 page", "3 to 5 pages", "6 to 10 pages", "More than 10 pages"];
++const WHEN = [o("Within 48 hours"), o("Within 1 week"), o("Within 2 weeks"), o("Within 1 month"), o("A specific date", true)];
++
++export const OPTION_SETS: Record<string, PickerSet> = {
++  // ---- wording the client used
++  timeline: { q: "when do you need it by?", options: WHEN },
++  budget: {
++    q: "what is your budget?",
++    options: [o("A fixed amount", true), o("A price range", true), o("Send me a quote and I will decide"), o("Hourly rate", true)],
++  },
++  modern: { q: "which look do you have in mind?", options: [...LOOKS.map((l) => o(l)), o("Like a site I will send", true)] },
++  simple: {
++    q: "what does it mean to you?",
++    options: [o("Few features"), o("A plain, uncluttered look"), o("Very easy to use"), o("All of these")],
++  },
++  taste: {
++    q: "which style fits best?",
++    options: [o("Minimal and light"), o("Elegant and premium"), o("Playful and friendly"), o("Bold and colourful")],
++  },
++  quality: {
++    q: "what should it feel like?",
++    options: [o("Trustworthy and corporate"), o("High-end and luxurious"), o("Polished but budget-friendly"), o("Like a brand I will name", true)],
++  },
++  usability: {
++    q: "what should be easy, and for whom?",
++    options: [
++      o("First-time visitors finish the main task without help"),
++      o("Works well on a phone"),
++      o("I can update it myself without a developer"),
++      o("All of these"),
++    ],
++  },
++  performance: {
++    q: "do you mean speed of delivery or speed of the product?",
++    options: [o("Fast delivery of the work"), o("Fast page loading"), o("Both")],
++  },
++  secure: {
++    q: "what matters most here?",
++    options: [o("Protect logins and passwords"), o("Handle payments safely"), o("Protect personal data"), o("Handle many users at once")],
++  },
++  scope: {
++    q: "how should extras be handled?",
++    options: [o("Only what is listed"), o("I will send the full list of extras", true), o("Extras are quoted separately")],
++  },
++  revisions: { q: "how many rounds of revisions are included?", options: [o("2 rounds"), o("3 rounds"), o("5 rounds")] },
++  risk: {
++    q: "how will payment work?",
++    options: [o("Paid trial task"), o("Deposit before work starts"), o("Payment by milestones"), o("Full payment on delivery")],
++  },
++  quantity: { q: "what number do you need?", options: [o("1 to 3"), o("4 to 6"), o("7 to 10"), o("More than 10")] },
++  pages: { q: "how many pages do you need?", options: PAGES.map((p) => o(p)) },
++  reference: {
++    q: "what should be taken from it?",
++    options: [o("Its look"), o("Its features"), o("Its overall flow"), o("Ideas only, make it different")],
++  },
++
++  // ---- conflicts between two things the client wrote
++  "conflict-simple": {
++    q: "which matters more?",
++    options: [o("Keep it simple, add advanced features later"), o("Advanced features matter most"), o("Both, adjust time and budget")],
++  },
++  "conflict-price": {
++    q: "which matters more?",
++    options: [o("Low cost matters most"), o("Premium quality matters most"), o("Premium look with fewer features")],
++  },
++  "conflict-timing": {
++    q: "what comes first?",
++    options: [o("Core features first, the rest later"), o("Everything at once, later date"), o("Everything at once, bigger budget")],
++  },
++
++  // ---- decisions the request did not make
++  deadline: { q: "when do you need it by?", options: WHEN },
++  content: {
++    q: "who provides the text, images and logo?",
++    options: [o("I provide everything"), o("You write the text, I provide images and logo"), o("You provide everything"), o("I will list who does what", true)],
++  },
++  "spec:done": {
++    q: "how will we know the work is finished?",
++    options: [o("When I approve it in writing"), o("When all listed features work"), o("After a final review call")],
++  },
++  "spec:revisions": { q: "how many rounds of revisions are included?", options: [o("2 rounds"), o("3 rounds"), o("5 rounds")] },
++  "spec:hosting": {
++    q: "who arranges hosting and the domain name?",
++    options: [o("I arrange and pay for them"), o("You arrange them and I pay"), o("You arrange them and include the cost")],
++  },
++  "spec:mobile": {
++    q: "how important is it to work on phones?",
++    options: [o("Must work well on phones and tablets"), o("Desktop first, phones later")],
++  },
++  "spec:maintenance": {
++    q: "what support is needed after launch?",
++    options: [o("None after launch"), o("1 month of fixes"), o("3 months of support"), o("An ongoing monthly plan")],
++  },
++  "spec:platforms": {
++    q: "which platforms should it run on?",
++    options: [o("iOS only"), o("Android only"), o("iOS and Android"), o("A web app")],
++  },
++  "spec:length": {
++    q: "how long should it be?",
++    options: [o("Under 30 seconds"), o("30 to 60 seconds"), o("1 to 3 minutes"), o("Over 3 minutes")],
++  },
++  "spec:concepts": { q: "how many concepts should be delivered?", options: [o("1 concept"), o("2 concepts"), o("3 concepts")] },
++  "spec:docformat": { q: "which file format do you need?", options: [o("Word"), o("PDF"), o("PowerPoint")] },
++  "spec:formats": {
++    q: "which file formats do you need?",
++    options: [o("PNG and SVG"), o("PDF for print"), o("All common formats")],
++  },
++  "spec:usage": {
++    q: "where will it be used?",
++    options: [o("Print"), o("Web and social media"), o("Both print and digital")],
++  },
++  "spec:publish": {
++    q: "who publishes the app to the stores?",
++    options: [o("I publish it from my developer account"), o("You publish it from your account"), o("Not needed yet")],
++  },
++};
++
++/** The option set for an Unclear or Missing point, or null when none fits. */
++export function pickerFor(item: Pick<Item, "optionKey" | "status">): PickerSet | null {
++  if (item.status === "confirmed" || !item.optionKey) return null;
++  return OPTION_SETS[item.optionKey] ?? null;
++}
++
++const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
++
++/** The multiple-choice question as it appears in the client message. */
++export function pickerQuestion(item: Pick<Item, "quotes">, set: PickerSet): string {
++  const quote = item.quotes[0]?.text;
++  return quote ? `You said “${quote}”: ${set.q}` : cap(set.q);
++}
++
++export const LETTERS = "abcdefghij";
++
++/** Letter for an option index (a, b, c, ...). */
++export const letterFor = (i: number) => LETTERS[i] ?? String(i + 1);
+diff --git a/src/styles.css b/src/styles.css
+index c360e5d..a0c05bc 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -2360,3 +2360,84 @@ h1 {
+     scroll-behavior: auto !important;
+   }
+ }
++
++/* ---- Vague-word picker ---- */
++.picker {
++  display: flex;
++  align-items: flex-start;
++  gap: 10px;
++  flex-wrap: wrap;
++  margin-top: 10px;
++}
++.picker-label {
++  font-size: 13px;
++  font-weight: 700;
++  color: var(--muted);
++  padding-top: 6px;
++}
++.picker-chips {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++  flex: 1;
++  min-width: 0;
++}
++.picker-chip {
++  border: 1.5px solid var(--border-strong);
++  background: var(--surface);
++  color: var(--text);
++  border-radius: 999px;
++  padding: 5px 12px;
++  font: inherit;
++  font-size: 13px;
++  font-weight: 600;
++  cursor: pointer;
++  text-align: left;
++  transition: background 0.12s ease, border-color 0.12s ease;
++}
++.picker-chip:hover {
++  background: var(--accent-soft);
++  border-color: var(--accent-text);
++}
++.picker-chip.is-selected {
++  background: var(--accent-text);
++  border-color: var(--accent-text);
++  color: var(--surface);
++}
++.picker-other {
++  border-style: dashed;
++  color: var(--muted);
++}
++.row-picker {
++  padding: 0 16px 12px;
++}
++.q-mode {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  flex-wrap: wrap;
++  margin-bottom: 12px;
++}
++.q-mode-btn {
++  border: 1.5px solid var(--border-strong);
++  background: var(--surface);
++  color: var(--text);
++  border-radius: 999px;
++  padding: 6px 14px;
++  font: inherit;
++  font-size: 14px;
++  font-weight: 700;
++  cursor: pointer;
++}
++.q-mode-btn.is-on {
++  background: var(--accent-text);
++  border-color: var(--accent-text);
++  color: var(--surface);
++}
++.q-mode-hint {
++  flex-basis: 100%;
++  font-size: 13px;
++}
++@media (prefers-reduced-motion: reduce) {
++  .picker-chip { transition: none; }
++}
+diff --git a/src/types.ts b/src/types.ts
+index 5baec6a..faf2617 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -32,6 +32,8 @@ export interface Item {
+   question?: string;
+   /** 1 = ask before quoting, 2 = ask before starting, 3 = can wait */
+   priority: 1 | 2 | 3;
++  /** Which set of concrete options (see picker.ts) fits this unclear or missing point */
++  optionKey?: string;
+ }
+ 
+ export interface Analysis {
+-- 
+2.43.0
+

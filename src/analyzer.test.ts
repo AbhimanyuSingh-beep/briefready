@@ -170,3 +170,27 @@ describe("never over-confirm (regression)", () => {
       for (const q of i.quotes) expect(t.slice(q.start, q.end)).toBe(q.text);
   });
 });
+
+describe("bare budget amounts", () => {
+  it("confirms 'budget is 200' and asks for the currency instead of marking budget missing", () => {
+    const a = analyze("Build website for client within 10 hours budget is 200");
+    const b = a.items.find((i) => i.status === "confirmed" && i.category === "Budget");
+    expect(b?.quotes[0].text.toLowerCase()).toBe("budget is 200");
+    expect(find(a.items, "missing", /^Budget$/)).toBeUndefined();
+    expect(find(a.items, "missing", /Budget currency/)).toBeTruthy();
+  });
+  it("handles other orderings and punctuation", () => {
+    for (const x of ["My budget: 500", "budget of about 1,500", "we have a 300 budget"]) {
+      const a = analyze(`Need a logo. ${x}`);
+      expect(a.items.some((i) => i.status === "confirmed" && i.category === "Budget"), x).toBe(true);
+    }
+  });
+  it("does not confirm a budget when none is stated", () => {
+    const a = analyze("Build a website. No budget yet, budget is flexible.");
+    expect(a.items.some((i) => i.status === "confirmed" && i.category === "Budget")).toBe(false);
+  });
+  it("does not treat '$200' as currency-less", () => {
+    const a = analyze("Build a website, budget is $200");
+    expect(find(a.items, "missing", /Budget currency/)).toBeUndefined();
+  });
+});

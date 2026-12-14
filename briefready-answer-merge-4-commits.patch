@@ -1,0 +1,2447 @@
+From 3447db8b990c038e22f50e287a4b9ae98e791867 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 21:52:55 -0800
+Subject: [PATCH 1/4] Add merge.ts: parse a client's short reply into proposed
+ answers
+
+parseReply(reply, entries) reads 1b 2a 3c, 1-b / 2) a, Q1: b, 3: 15 Dec,
+3 - about 5 pages, 4a 20k, written-out option labels and the
+something-else letter followed by text. It only proposes changes: unknown
+letters or numbers, ambiguous lines and options missing a value go to
+unmatched, duplicates keep the last answer marked check, and sourceText is
+the exact slice of the reply.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VxuRSCTuf42KURXquJ4jS3
+---
+ src/merge.test.ts | 273 +++++++++++++++++++++++++++++++
+ src/merge.ts      | 402 ++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 675 insertions(+)
+ create mode 100644 src/merge.test.ts
+ create mode 100644 src/merge.ts
+
+diff --git a/src/merge.test.ts b/src/merge.test.ts
+new file mode 100644
+index 0000000..c059617
+--- /dev/null
++++ b/src/merge.test.ts
+@@ -0,0 +1,273 @@
++import { describe, expect, it } from "vitest";
++import type { QuestionEntry } from "./exporters";
++import { parseReply } from "./merge";
++import { OPTION_SETS } from "./picker";
++
++const entry = (n: number, key: string | null): QuestionEntry => ({
++  n,
++  itemId: `item-${n}`,
++  priority: 1,
++  text: `Question ${n}`,
++  options: key ? OPTION_SETS[key].options : null,
++});
++
++/**
++ * 1 pages      a) 1 page  b) 3 to 5 pages  c) 6 to 10 pages  d) More than 10 pages  e) Something else
++ * 2 revisions  a) 2 rounds  b) 3 rounds  c) 5 rounds  d) Something else
++ * 3 deadline   a) Within 48 hours  b) Within 1 week  c) Within 2 weeks  d) Within 1 month  e) A specific date: ____  f) Something else
++ * 4 budget     a) A fixed amount: ____  b) A price range: ____  c) Send me a quote and I will decide  d) Hourly rate: ____  e) Something else
++ * 5 (no options, a plain question)
++ * 6 content    a) I provide everything  b) ...  c) ...  d) I will list who does what: ____  e) Something else
++ */
++const ENTRIES = [entry(1, "pages"), entry(2, "revisions"), entry(3, "deadline"), entry(4, "budget"), entry(5, null), entry(6, "content")];
++
++const vals = (r: ReturnType<typeof parseReply>) => r.changes.map((c) => [c.entryN, c.value]);
++
++describe("parseReply: reply styles", () => {
++  it("reads compact letters: 1b 2a 3c", () => {
++    const r = parseReply("1b 2a 3c", ENTRIES);
++    expect(vals(r)).toEqual([
++      [1, "3 to 5 pages"],
++      [2, "2 rounds"],
++      [3, "Within 2 weeks"],
++    ]);
++    expect(r.unmatched).toEqual([]);
++    for (const c of r.changes) {
++      expect(c.kind).toBe("option");
++      expect(c.confidence).toBe("exact");
++    }
++  });
++
++  it("reads separators: 1-b, 2) a", () => {
++    const r = parseReply("1-b, 2) a", ENTRIES);
++    expect(vals(r)).toEqual([
++      [1, "3 to 5 pages"],
++      [2, "2 rounds"],
++    ]);
++    expect(r.changes.map((c) => c.sourceText)).toEqual(["1-b", "2) a"]);
++    expect(r.unmatched).toEqual([]);
++  });
++
++  it("reads Q1: b and is case-insensitive", () => {
++    expect(vals(parseReply("Q1: b", ENTRIES))).toEqual([[1, "3 to 5 pages"]]);
++    expect(vals(parseReply("1B 2A", ENTRIES))).toEqual([
++      [1, "3 to 5 pages"],
++      [2, "2 rounds"],
++    ]);
++    expect(vals(parseReply("q3 - c", ENTRIES))).toEqual([[3, "Within 2 weeks"]]);
++  });
++
++  it("reads free text after a colon: 1b 2a 3: 15 Dec", () => {
++    const r = parseReply("1b 2a 3: 15 Dec", ENTRIES);
++    expect(vals(r)).toEqual([
++      [1, "3 to 5 pages"],
++      [2, "2 rounds"],
++      [3, "15 Dec"],
++    ]);
++    const free = r.changes[2];
++    expect(free.kind).toBe("free");
++    expect(free.sourceText).toBe("3: 15 Dec");
++    expect(free.confidence).toBe("exact");
++  });
++
++  it("reads free text after a dash: 3 - about 5 pages", () => {
++    const r = parseReply("5 - about 5 pages", ENTRIES);
++    expect(vals(r)).toEqual([[5, "about 5 pages"]]);
++    expect(r.changes[0].kind).toBe("free");
++    expect(parseReply("1 - about 5 pages", ENTRIES).changes[0].value).toBe("about 5 pages");
++  });
++
++  it("keeps the client's own words, trimmed, with no format guessing", () => {
++    const r = parseReply("3:   ~15th Dec, if possible!   ", ENTRIES);
++    expect(r.changes[0].value).toBe("~15th Dec, if possible!");
++    expect(parseReply("3: 12/15", ENTRIES).changes[0].value).toBe("12/15");
++    expect(parseReply("3: tomorrow-ish", ENTRIES).changes[0].value).toBe("tomorrow-ish");
++  });
++
++  it("reads an option with a blank: 4a 20k", () => {
++    const r = parseReply("4a 20k", ENTRIES);
++    expect(r.changes).toHaveLength(1);
++    expect(r.changes[0]).toMatchObject({ entryN: 4, value: "A fixed amount: 20k", kind: "option", confidence: "exact", sourceText: "4a 20k" });
++    expect(vals(parseReply("4d: 45 per hour", ENTRIES))).toEqual([[4, "Hourly rate: 45 per hour"]]);
++    expect(vals(parseReply("3e 15 Dec", ENTRIES))).toEqual([[3, "A specific date: 15 Dec"]]);
++  });
++
++  it("an option with a blank ends at the next answer: 1b 4a 20k 6a", () => {
++    const r = parseReply("1b 4a 20k 6a", ENTRIES);
++    expect(vals(r)).toEqual([
++      [1, "3 to 5 pages"],
++      [4, "A fixed amount: 20k"],
++      [6, "I provide everything"],
++    ]);
++  });
++
++  it("reads the something-else letter followed by text", () => {
++    const r = parseReply("3f after the holidays\n2d: 4 rounds", ENTRIES);
++    expect(vals(r)).toEqual([
++      [3, "after the holidays"],
++      [2, "4 rounds"],
++    ]);
++    for (const c of r.changes) expect(c.kind).toBe("free");
++  });
++
++  it("reads option labels written out", () => {
++    const exact = parseReply("1. 1 page", ENTRIES);
++    expect(exact.changes[0]).toMatchObject({ value: "1 page", kind: "option", confidence: "exact" });
++    expect(parseReply("3) within 2 weeks", ENTRIES).changes[0]).toMatchObject({ value: "Within 2 weeks", confidence: "exact" });
++    expect(parseReply("4: A price range: 2k to 3k", ENTRIES).changes[0]).toMatchObject({ value: "A price range: 2k to 3k", kind: "option" });
++  });
++
++  it("a written-out fragment of one label is an option, but marked check", () => {
++    const r = parseReply("3. 1 week", ENTRIES);
++    expect(r.changes[0]).toMatchObject({ entryN: 3, value: "Within 1 week", kind: "option", confidence: "check" });
++    expect(r.changes[0].note).toBeTruthy();
++  });
++
++  it("works across lines, with bullets", () => {
++    const r = parseReply("1b\n- 2a\n* 3: 15 Dec", ENTRIES);
++    expect(vals(r)).toEqual([
++      [1, "3 to 5 pages"],
++      [2, "2 rounds"],
++      [3, "15 Dec"],
++    ]);
++  });
++
++  it("sourceText is always the exact slice of the reply", () => {
++    const reply = "Hi!\n1-b, 2) a;  3: 15 Dec\r\n4a 20k - thanks";
++    const r = parseReply(reply, ENTRIES);
++    expect(r.changes.length).toBeGreaterThan(0);
++    for (const c of r.changes) expect(reply.includes(c.sourceText), c.sourceText).toBe(true);
++    for (const u of r.unmatched) expect(reply.includes(u.sourceText), u.sourceText).toBe(true);
++  });
++});
++
++describe("parseReply: never invent an answer", () => {
++  it("a letter that is not an option goes to unmatched", () => {
++    const r = parseReply("2g", ENTRIES);
++    expect(r.changes).toEqual([]);
++    expect(r.unmatched).toHaveLength(1);
++    expect(r.unmatched[0]).toMatchObject({ sourceText: "2g", entryN: 2 });
++    expect(r.unmatched[0].reason).toMatch(/no option/i);
++    // letter beyond the "something else" letter
++    expect(parseReply("2e", ENTRIES).unmatched).toHaveLength(1);
++    expect(parseReply("2d", ENTRIES).unmatched).toHaveLength(1); // d is "something else" with no text
++  });
++
++  it("a number that is not a question goes to unmatched", () => {
++    const r = parseReply("9b 1a", ENTRIES);
++    expect(vals(r)).toEqual([[1, "1 page"]]);
++    expect(r.unmatched).toHaveLength(1);
++    expect(r.unmatched[0]).toMatchObject({ sourceText: "9b" });
++    expect(r.unmatched[0].reason).toMatch(/no question 9/i);
++    expect(parseReply("9: 15 Dec", ENTRIES).unmatched[0].reason).toMatch(/no question 9/i);
++  });
++
++  it("a letter on a question that has no letters goes to unmatched", () => {
++    const r = parseReply("5b", ENTRIES);
++    expect(r.changes).toEqual([]);
++    expect(r.unmatched).toHaveLength(1);
++  });
++
++  it("a choice with a blank but no value goes to unmatched", () => {
++    const r = parseReply("4a\n3e", ENTRIES);
++    expect(r.changes).toEqual([]);
++    expect(r.unmatched).toHaveLength(2);
++    expect(r.unmatched[0].reason).toMatch(/needs a value/i);
++  });
++
++  it("something else with no text goes to unmatched", () => {
++    const r = parseReply("3f", ENTRIES);
++    expect(r.changes).toEqual([]);
++    expect(r.unmatched[0].reason).toMatch(/something else/i);
++  });
++
++  it("a number with no answer goes to unmatched", () => {
++    expect(parseReply("3:", ENTRIES).unmatched).toHaveLength(1);
++    expect(parseReply("3", ENTRIES).unmatched).toHaveLength(1);
++  });
++
++  it("an ambiguous letter is not applied: 3: a few weeks", () => {
++    const r = parseReply("3: a few weeks", ENTRIES);
++    expect(r.changes).toEqual([]);
++    expect(r.unmatched).toHaveLength(1);
++    expect(r.unmatched[0].sourceText).toBe("3: a few weeks");
++    expect(r.unmatched[0].reason).toMatch(/option a/i);
++  });
++
++  it("a written answer that fits several options is not applied", () => {
++    const r = parseReply("2: rounds", ENTRIES);
++    expect(r.changes).toEqual([]);
++    expect(r.unmatched[0].reason).toMatch(/more than one option/i);
++  });
++
++  it("a lone letter on a plain question with words after it is just free text", () => {
++    expect(vals(parseReply("5: a few pages", ENTRIES))).toEqual([[5, "a few pages"]]);
++  });
++
++  it("a line that starts with a number but is not an answer is listed, not dropped", () => {
++    const r = parseReply("10:30 works for me", ENTRIES);
++    expect(r.changes).toEqual([]);
++    expect(r.unmatched).toHaveLength(1);
++    expect(r.unmatched[0].sourceText).toBe("10:30 works for me");
++  });
++
++  it("an empty reply gives nothing", () => {
++    expect(parseReply("", ENTRIES)).toEqual({ changes: [], unmatched: [] });
++    expect(parseReply("  \n\n \t ", ENTRIES)).toEqual({ changes: [], unmatched: [] });
++  });
++
++  it("no questions means everything is unmatched", () => {
++    const r = parseReply("1b", []);
++    expect(r.changes).toEqual([]);
++    expect(r.unmatched).toHaveLength(1);
++  });
++});
++
++describe("parseReply: chatter and duplicates", () => {
++  it("ignores greetings and sign-offs", () => {
++    const r = parseReply("Hi Sam,\nThanks for the questions!\n1b 2a\nTalk soon,\nPriya", ENTRIES);
++    expect(vals(r)).toEqual([
++      [1, "3 to 5 pages"],
++      [2, "2 rounds"],
++    ]);
++    expect(r.unmatched).toEqual([]);
++    for (const c of r.changes) expect(c.confidence).toBe("exact");
++  });
++
++  it("ignores words after an answer: 1b thanks!", () => {
++    const r = parseReply("1b thanks! 2a sounds good", ENTRIES);
++    expect(vals(r)).toEqual([
++      [1, "3 to 5 pages"],
++      [2, "2 rounds"],
++    ]);
++    expect(r.changes[0].sourceText).toBe("1b");
++  });
++
++  it("an answer found inside a sentence is marked check", () => {
++    const r = parseReply("I would go with 1b I think", ENTRIES);
++    expect(vals(r)).toEqual([[1, "3 to 5 pages"]]);
++    expect(r.changes[0].confidence).toBe("check");
++  });
++
++  it("text that contains 3D or a time does not split the answer", () => {
++    expect(vals(parseReply("5: I want 3D models by 10:30", ENTRIES))).toEqual([[5, "I want 3D models by 10:30"]]);
++  });
++
++  it("a duplicate answer keeps the last one, marked check", () => {
++    const r = parseReply("1a 2b 1c", ENTRIES);
++    expect(vals(r)).toEqual([
++      [2, "3 rounds"],
++      [1, "6 to 10 pages"],
++    ]);
++    const dup = r.changes.find((c) => c.entryN === 1)!;
++    expect(dup.confidence).toBe("check");
++    expect(dup.note).toMatch(/twice/i);
++    expect(r.changes.find((c) => c.entryN === 2)!.confidence).toBe("exact");
++  });
++
++  it("a duplicate with the same value is still marked check", () => {
++    const r = parseReply("1b\n1b", ENTRIES);
++    expect(r.changes).toHaveLength(1);
++    expect(r.changes[0].confidence).toBe("check");
++  });
++});
+diff --git a/src/merge.ts b/src/merge.ts
+new file mode 100644
+index 0000000..3eb6f79
+--- /dev/null
++++ b/src/merge.ts
+@@ -0,0 +1,402 @@
++import type { QuestionEntry } from "./exporters";
++import { LETTERS } from "./picker";
++
++/**
++ * Answer merge: reads the client's short reply ("1b 2a 3: 15 Dec") and proposes
++ * answers for the numbered questions of the multiple-choice message.
++ *
++ * Rules that never bend:
++ *  - Nothing is applied here. This only PROPOSES changes; the caller shows them
++ *    and the user approves each one.
++ *  - Nothing is invented. If a line is ambiguous it is listed as unmatched.
++ *  - Free-text values keep the client's own words (trimmed, nothing else).
++ *  - sourceText is always the exact slice of the reply the change came from.
++ */
++
++export type Confidence = "exact" | "check";
++
++export interface Change {
++  itemId: string;
++  /** The question number the client answered (as shown in the message) */
++  entryN: number;
++  /** The answer to store: an option label ("Within 1 week"), "Label: value", or the client's own words */
++  value: string;
++  /** option = one of the offered choices; free = the client's own words */
++  kind: "option" | "free";
++  /** Exact slice of the reply this change was read from */
++  sourceText: string;
++  /** exact = unambiguous reading; check = a reading the user should look at before accepting */
++  confidence: Confidence;
++  /** Why it needs a look, when it does */
++  note?: string;
++}
++
++export interface Unmatched {
++  /** Exact slice of the reply that could not be matched */
++  sourceText: string;
++  reason: string;
++  entryN?: number;
++}
++
++export interface ParseResult {
++  changes: Change[];
++  unmatched: Unmatched[];
++}
++
++// ---- head patterns: where an answer starts ---------------------------------
++const PREFIX = String.raw`(?:q(?:uestion)?\.?[ \t]*|#[ \t]*)?`;
++/** "1b", "Q1b" */
++const COMPACT = new RegExp(`${PREFIX}(\\d{1,3})([a-j])(?![a-z0-9])`, "iy");
++/** "1)", "Q1:", "3 - ", "1-b", "1. " (not "10:30", "1.5", "15-20") */
++const DELIM = new RegExp(`${PREFIX}(\\d{1,3})[ \\t]*([).:\\-\\u2013\\u2014=])(?!\\d)[ \\t]*`, "iy");
++/** "1 b" (line start only) */
++const SPACED = new RegExp(`${PREFIX}(\\d{1,3})[ \\t]+([a-j])(?![a-z0-9])`, "iy");
++const STANDALONE_LETTER = /([a-j])(?![A-Za-z0-9])/iy;
++
++function sticky(re: RegExp, s: string, at: number): RegExpExecArray | null {
++  re.lastIndex = at;
++  return re.exec(s);
++}
++
++const norm = (s: string) =>
++  s
++    .toLowerCase()
++    .replace(/[^\p{L}\p{N}\s]/gu, " ")
++    .replace(/\s+/g, " ")
++    .trim();
++
++/** Lower-cased, whitespace-collapsed reply text, used to recognise a reply that was already applied. */
++export const normalizeReply = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
++
++const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
++
++function lettersFor(e: QuestionEntry): string {
++  const last = LETTERS[e.options ? e.options.length : 0];
++  return `a to ${last}`;
++}
++
++/** True when a new answer starts at this position (used to find where free text ends). */
++function headAt(line: string, k: number): boolean {
++  return Boolean(sticky(COMPACT, line, k) || sticky(DELIM, line, k));
++}
++
++/**
++ * Where a free-text answer that starts at `from` ends: at the end of the line,
++ * at a comma or semicolon followed by a new answer, or at a later, known
++ * compact answer such as "5b" (only for higher question numbers, so "3D models" stays text).
++ */
++function textEnd(line: string, from: number, curN: number, byN: Map<number, QuestionEntry>): number {
++  for (let j = from; j < line.length; j++) {
++    const ch = line[j];
++    if (ch === "," || ch === ";") {
++      let k = j + 1;
++      while (k < line.length && /[ \t]/.test(line[k])) k++;
++      if (headAt(line, k)) return j;
++    } else if (/[ \t]/.test(ch)) {
++      let k = j;
++      while (k < line.length && /[ \t]/.test(line[k])) k++;
++      const m = sticky(COMPACT, line, k);
++      if (m) {
++        const n = Number(m[1]);
++        const e = byN.get(n);
++        const idx = LETTERS.indexOf(m[2].toLowerCase());
++        if (e && e.options && n > curN && idx <= e.options.length) return j;
++      }
++    }
++  }
++  return line.length;
++}
++
++type LabelMatch =
++  | { kind: "option"; idx: number; value?: string; confidence: Confidence; note?: string }
++  | { kind: "needs-value"; idx: number }
++  | { kind: "ambiguous" }
++  | null;
++
++/** Match a written-out answer against the option labels of a question. */
++function matchLabel(body: string, options: NonNullable<QuestionEntry["options"]>): LabelMatch {
++  const nb = norm(body);
++  if (!nb) return null;
++  // 1. the label written out in full
++  for (let i = 0; i < options.length; i++) {
++    if (norm(options[i].label) === nb) return options[i].needsValue ? { kind: "needs-value", idx: i } : { kind: "option", idx: i, confidence: "exact" };
++  }
++  // 2. "A specific date: 15 Dec" for options that take a value
++  for (let i = 0; i < options.length; i++) {
++    if (!options[i].needsValue) continue;
++    const m = new RegExp(`^${esc(options[i].label)}[ \\t]*[:\\-\\u2013\\u2014]?[ \\t]*(.+)$`, "i").exec(body.trim());
++    if (m && m[1].trim()) return { kind: "option", idx: i, value: m[1].trim(), confidence: "exact" };
++  }
++  // 3. a part of one label ("1 week" for "Within 1 week") or a label plus a few extra words
++  const hits: number[] = [];
++  options.forEach((o, i) => {
++    const nl = ` ${norm(o.label)} `;
++    if (nl.includes(` ${nb} `) || ` ${nb} `.startsWith(nl)) hits.push(i);
++  });
++  if (hits.length === 1) {
++    const i = hits[0];
++    if (options[i].needsValue) return null; // cannot prove a value from a label fragment
++    return { kind: "option", idx: i, confidence: "check", note: `Read as the option “${options[i].label}”. Check it is what the client meant.` };
++  }
++  if (hits.length > 1) return { kind: "ambiguous" };
++  return null;
++}
++
++/**
++ * Read a client reply against the numbered questions of the message that was sent.
++ * Pure: no side effects, nothing is applied.
++ */
++export function parseReply(reply: string, entries: QuestionEntry[]): ParseResult {
++  const byN = new Map<number, QuestionEntry>(entries.map((e) => [e.n, e]));
++  const found: { change: Change; pos: number }[] = [];
++  const unmatchedAt: { u: Unmatched; pos: number }[] = [];
++
++  const lines = reply.split("\n");
++  let base = 0;
++  for (const raw of lines) {
++    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
++    scanLine(line, base);
++    base += raw.length + 1;
++  }
++
++  function scanLine(line: string, off: number) {
++    const bullet = /^[ \t]*(?:[-*\u2022][ \t]+)?/.exec(line)![0].length;
++    let i = bullet;
++    let answered = false; // an answer was already read on this line
++    let matchedAny = false;
++
++    const slice = (a: number, b: number) => reply.slice(off + a, off + b);
++    const trimEnd = (a: number, b: number) => {
++      let e = b;
++      while (e > a && /[\s,;]/.test(line[e - 1])) e--;
++      return e;
++    };
++    const bad = (a: number, b: number, reason: string, entryN?: number) => {
++      const e = trimEnd(a, b);
++      unmatchedAt.push({ u: { sourceText: slice(a, e), reason, entryN }, pos: off + a });
++    };
++
++    while (i < line.length) {
++      const atStart = i === bullet;
++      const okBoundary = atStart || /[\s,;(]/.test(line[i - 1]);
++      if (!okBoundary) {
++        i++;
++        continue;
++      }
++      let m: RegExpExecArray | null = sticky(COMPACT, line, i);
++      let form: "compact" | "delim" | "spaced" = "compact";
++      if (!m) {
++        m = sticky(DELIM, line, i);
++        form = "delim";
++      }
++      if (!m && atStart) {
++        m = sticky(SPACED, line, i);
++        form = "spaced";
++      }
++      if (!m) {
++        i++;
++        continue;
++      }
++
++      const headStart = i;
++      const n = Number(m[1]);
++      const entry = byN.get(n);
++      const trusted = atStart || answered; // a head found in the middle of chatter needs a look
++      const headEnd = m.index + m[0].length;
++      matchedAny = true;
++
++      // The letter written right after the number (1b, 1 b), or standing alone after a separator (1-b, 2) a)
++      let letterCh: string | null = null;
++      let letterEnd = headEnd;
++      if (form === "compact") {
++        letterCh = m[2];
++      } else if (form === "spaced") {
++        letterCh = m[2];
++      } else {
++        const l = sticky(STANDALONE_LETTER, line, headEnd);
++        if (l) {
++          letterCh = l[1];
++          letterEnd = headEnd + 1;
++        }
++      }
++      if (form !== "delim") letterEnd = headEnd;
++
++      const nextIsAnswer = (from: number) => {
++        let k = from;
++        while (k < line.length && /[ \t,;]/.test(line[k])) k++;
++        return k >= line.length || headAt(line, k);
++      };
++
++      // ---- unknown question number
++      if (!entry) {
++        const end = letterCh && form !== "delim" ? letterEnd : textEnd(line, headEnd, n, byN);
++        bad(headStart, end, `There is no question ${n} in the message.`);
++        i = Math.max(end, headStart + 1);
++        answered = true;
++        continue;
++      }
++
++      const opts = entry.options;
++      const addChange = (c: Omit<Change, "itemId" | "entryN">, a: number) =>
++        found.push({ change: { itemId: entry.itemId, entryN: n, ...c }, pos: off + a });
++
++      // ---- a letter is the answer?
++      let useLetter = letterCh !== null;
++      if (useLetter && form === "delim" && !opts && /^[ \t]+[^\s,;.!?)]/.test(line.slice(letterEnd)) && !nextIsAnswer(letterEnd)) {
++        // "3: a few pages" on a question without letters: the "a" is just a word
++        useLetter = false;
++      }
++      if (useLetter && letterCh && !opts) {
++        bad(headStart, letterEnd, `Question ${n} has no lettered options, so “${letterCh}” cannot be matched.`, n);
++        i = Math.max(letterEnd, headStart + 1);
++        answered = true;
++        continue;
++      }
++      if (useLetter && letterCh && opts) {
++        const idx = LETTERS.indexOf(letterCh.toLowerCase());
++        const after = line.slice(letterEnd);
++        const wordsFollow = form !== "compact" && /^[ \t]+[^\s,;.!?)]/.test(after) && !nextIsAnswer(letterEnd);
++        if (idx > opts.length) {
++          const end = letterEnd;
++          bad(headStart, end, `Question ${n} has no option “${letterCh}” (choices are ${lettersFor(entry)}).`, n);
++          i = Math.max(end, headStart + 1);
++          answered = true;
++          continue;
++        }
++
++        // A bare "a" followed by words cannot be told apart from the English article.
++        // Try the written-out label ("A price range: 2k"); otherwise propose nothing.
++        if (wordsFollow && letterCh.toLowerCase() === "a" && form === "delim") {
++          const end = textEnd(line, headEnd, n, byN);
++          const body = line.slice(headEnd, trimEnd(headEnd, end)).trim();
++          const lm = matchLabel(body, opts);
++          if (lm?.kind === "option" || lm?.kind === "needs-value") {
++            useLetter = false;
++          } else {
++            bad(headStart, end, `Could not tell if “a” means option a or the word “a” in question ${n}. Not applied.`, n);
++            i = Math.max(end, headStart + 1);
++            answered = true;
++            continue;
++          }
++        }
++      }
++      if (useLetter && letterCh && opts) {
++        const idx = LETTERS.indexOf(letterCh.toLowerCase());
++        const isElse = idx === opts.length;
++        const needsValue = !isElse && Boolean(opts[idx].needsValue);
++
++        if (!isElse && !needsValue) {
++          const sourceEnd = letterEnd;
++          const spaced = form === "spaced";
++          addChange(
++            {
++              value: opts[idx].label,
++              kind: "option",
++              sourceText: slice(headStart, sourceEnd),
++              confidence: trusted && !spaced ? "exact" : "check",
++              note: !trusted ? "Found in the middle of a sentence." : spaced ? "Number and letter were separated by a space." : undefined,
++            },
++            headStart,
++          );
++          i = Math.max(sourceEnd, headStart + 1);
++          answered = true;
++          continue;
++        }
++
++        // "something else" letter, or an option with a blank: the text after the letter is the value
++        let vs = letterEnd;
++        while (vs < line.length && /[ \t:\-\u2013\u2014.)]/.test(line[vs])) vs++;
++        // "4a 5b": the next thing is a new answer, so this one has no value
++        const hasNextHead = sticky(COMPACT, line, vs) && byN.has(Number(sticky(COMPACT, line, vs)![1])) && Number(sticky(COMPACT, line, vs)![1]) !== n;
++        const end = hasNextHead ? vs : textEnd(line, vs, n, byN);
++        const valueEnd = trimEnd(vs, end);
++        const value = hasNextHead ? "" : line.slice(vs, valueEnd).trim();
++        if (!value) {
++          bad(headStart, Math.max(letterEnd, trimEnd(headStart, end)), isElse ? `Question ${n}: “something else” has no text after it.` : `Question ${n}: “${opts[idx].label}” needs a value (a date or an amount) and none was given.`, n);
++          i = Math.max(hasNextHead ? vs : end, headStart + 1);
++          answered = true;
++          continue;
++        }
++        addChange(
++          {
++            value: isElse ? value : `${opts[idx].label}: ${value}`,
++            kind: isElse ? "free" : "option",
++            sourceText: slice(headStart, valueEnd),
++            confidence: trusted ? "exact" : "check",
++            note: trusted ? undefined : "Found in the middle of a sentence.",
++          },
++          headStart,
++        );
++        i = Math.max(end, headStart + 1);
++        answered = true;
++        continue;
++      }
++
++      // ---- written-out answer: an option label or free text
++      const bodyStart = headEnd;
++      const end = textEnd(line, bodyStart, n, byN);
++      const bodyEnd = trimEnd(bodyStart, end);
++      const body = line.slice(bodyStart, bodyEnd).trim();
++      if (!body) {
++        bad(headStart, Math.max(bodyStart, bodyEnd), `Question ${n} has a number but no answer.`, n);
++        i = Math.max(end, headStart + 1);
++        answered = true;
++        continue;
++      }
++      const srcText = slice(headStart, bodyEnd);
++      if (opts) {
++        const lm = matchLabel(body, opts);
++        if (lm?.kind === "ambiguous") {
++          bad(headStart, bodyEnd, `“${body}” fits more than one option of question ${n}. Not applied.`, n);
++        } else if (lm?.kind === "needs-value") {
++          bad(headStart, bodyEnd, `Question ${n}: “${opts[lm.idx].label}” needs a value (a date or an amount) and none was given.`, n);
++        } else if (lm?.kind === "option") {
++          const label = opts[lm.idx].label;
++          addChange(
++            {
++              value: lm.value ? `${label}: ${lm.value}` : label,
++              kind: "option",
++              sourceText: srcText,
++              confidence: trusted ? lm.confidence : "check",
++              note: lm.note ?? (trusted ? undefined : "Found in the middle of a sentence."),
++            },
++            headStart,
++          );
++        } else {
++          addChange({ value: body, kind: "free", sourceText: srcText, confidence: trusted ? "exact" : "check", note: trusted ? undefined : "Found in the middle of a sentence." }, headStart);
++        }
++      } else {
++        addChange({ value: body, kind: "free", sourceText: srcText, confidence: trusted ? "exact" : "check", note: trusted ? undefined : "Found in the middle of a sentence." }, headStart);
++      }
++      i = Math.max(end, headStart + 1);
++      answered = true;
++    }
++
++    // A line that starts with a number but gave us nothing: show it instead of silently dropping it
++    if (!matchedAny && /^[ \t]*(?:[-*\u2022][ \t]+)?(?:q(?:uestion)?\.?[ \t]*|#[ \t]*)?\d/i.test(line)) {
++      const t = line.trim();
++      if (t) {
++        const a = line.indexOf(t);
++        unmatchedAt.push({ u: { sourceText: slice(a, a + t.length), reason: "Could not read an answer from this line." }, pos: off + a });
++      }
++    }
++  }
++
++  // Duplicates: the last answer for a question wins, and is marked "check"
++  const byItem = new Map<string, { change: Change; pos: number }>();
++  for (const f of found) {
++    const prev = byItem.get(f.change.itemId);
++    if (prev) {
++      f.change = {
++        ...f.change,
++        confidence: "check",
++        note: `Question ${f.change.entryN} was answered twice. Kept the last one (earlier: “${prev.change.sourceText}”).`,
++      };
++      byItem.delete(f.change.itemId);
++    }
++    byItem.set(f.change.itemId, f);
++  }
++  const changes = [...byItem.values()].sort((a, b) => a.pos - b.pos).map((f) => f.change);
++  const unmatched = unmatchedAt.sort((a, b) => a.pos - b.pos).map((x) => x.u);
++  return { changes, unmatched };
++}
+-- 
+2.43.0
+
+
+From 5ebf54673df5a00677d85d9d8890f621e6ede4cb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 21:54:34 -0800
+Subject: [PATCH 2/4] Add versions.ts: version history, diffVersions, apply and
+ restore
+
+v1 is the state after analysis; each approved merge makes the next version
+and records a what-changed list (title, from, to, the client's words).
+Restoring an old version creates a new version, so history is kept.
+planReply recognises a reply that was already applied, so pasting it twice
+proposes nothing even though the question numbers have moved.
+entriesForVersion lets a late reply be matched against the numbering of
+the message it answers. buildBrief takes an optional version label.
+Also: in merge.ts a free-text value now ends at a later known answer
+written as 3: or 3), so '2a 20k 3: about 5 pages' reads as two answers.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VxuRSCTuf42KURXquJ4jS3
+---
+ src/exporters.ts     |   5 +-
+ src/merge.test.ts    |  11 ++
+ src/merge.ts         |   8 +-
+ src/versions.test.ts | 238 +++++++++++++++++++++++++++++++++++++++++++
+ src/versions.ts      | 175 +++++++++++++++++++++++++++++++
+ 5 files changed, 434 insertions(+), 3 deletions(-)
+ create mode 100644 src/versions.test.ts
+ create mode 100644 src/versions.ts
+
+diff --git a/src/exporters.ts b/src/exporters.ts
+index d962ee3..d17f839 100644
+--- a/src/exporters.ts
++++ b/src/exporters.ts
+@@ -58,11 +58,12 @@ function line(v: View): string {
+   return `- ${v.title}: ${TBC}`;
+ }
+ 
+-export function buildBrief(a: Analysis, views: View[]): string {
++/** `versionLabel` (for example "v2") is added to the title when the brief belongs to a saved version. */
++export function buildBrief(a: Analysis, views: View[], versionLabel?: string): string {
+   const c = countByStatus(views);
+   const total = views.length;
+   const out: string[] = [];
+-  out.push("# Project brief (draft)", "");
++  out.push(versionLabel ? `# Project brief ${versionLabel} (draft)` : "# Project brief (draft)", "");
+   out.push(`_Built only from what the client wrote. Anything marked "${TBC}" still needs the client's answer._`, "");
+   out.push("## Original request", "", ...a.text.trim().split("\n").map((l) => `> ${l}`), "");
+   out.push("## Summary", "");
+diff --git a/src/merge.test.ts b/src/merge.test.ts
+index c059617..cecdb44 100644
+--- a/src/merge.test.ts
++++ b/src/merge.test.ts
+@@ -101,6 +101,17 @@ describe("parseReply: reply styles", () => {
+     ]);
+   });
+ 
++  it("a later answer written as N: ends an open value: 2d x 3: y", () => {
++    const r = parseReply("1b 4a 20k 5: call me first", ENTRIES);
++    expect(vals(r)).toEqual([
++      [1, "3 to 5 pages"],
++      [4, "A fixed amount: 20k"],
++      [5, "call me first"],
++    ]);
++    // a range inside the text is not a new answer
++    expect(vals(parseReply("4a 4 - 6k", ENTRIES))).toEqual([[4, "A fixed amount: 4 - 6k"]]);
++  });
++
+   it("reads the something-else letter followed by text", () => {
+     const r = parseReply("3f after the holidays\n2d: 4 rounds", ENTRIES);
+     expect(vals(r)).toEqual([
+diff --git a/src/merge.ts b/src/merge.ts
+index 3eb6f79..dc56a06 100644
+--- a/src/merge.ts
++++ b/src/merge.ts
+@@ -83,7 +83,7 @@ function headAt(line: string, k: number): boolean {
+ /**
+  * Where a free-text answer that starts at `from` ends: at the end of the line,
+  * at a comma or semicolon followed by a new answer, or at a later, known
+- * compact answer such as "5b" (only for higher question numbers, so "3D models" stays text).
++ * answer such as "5b" or "5:" (only for higher question numbers, so "3D models" stays text).
+  */
+ function textEnd(line: string, from: number, curN: number, byN: Map<number, QuestionEntry>): number {
+   for (let j = from; j < line.length; j++) {
+@@ -102,6 +102,12 @@ function textEnd(line: string, from: number, curN: number, byN: Map<number, Ques
+         const idx = LETTERS.indexOf(m[2].toLowerCase());
+         if (e && e.options && n > curN && idx <= e.options.length) return j;
+       }
++      // "20k 3: about 5 pages": a later, known question written as "3:" or "3)" (not "3 -", so "4 - 6 weeks" stays text)
++      const d = sticky(DELIM, line, k);
++      if (d && (d[2] === ":" || d[2] === ")")) {
++        const n = Number(d[1]);
++        if (n > curN && byN.has(n)) return j;
++      }
+     }
+   }
+   return line.length;
+diff --git a/src/versions.test.ts b/src/versions.test.ts
+new file mode 100644
+index 0000000..1e99193
+--- /dev/null
++++ b/src/versions.test.ts
+@@ -0,0 +1,238 @@
++import { describe, expect, it } from "vitest";
++import { analyze } from "./analyzer";
++import { applyAnswers, buildBrief, buildQuestions, countByStatus, questionEntries } from "./exporters";
++import { parseReply } from "./merge";
++import type { Change } from "./merge";
++import { applyChanges, currentVersion, diffVersions, entriesForVersion, initialVersion, planReply, restoreVersion, settledCount } from "./versions";
++import type { Version } from "./versions";
++
++const T0 = new Date("2026-12-13T10:00:00.000Z");
++const T1 = new Date("2026-12-13T11:00:00.000Z");
++const T2 = new Date("2026-12-13T12:00:00.000Z");
++const T3 = new Date("2026-12-13T13:00:00.000Z");
++
++const analysis = analyze("Build a modern website quickly.");
++const ids = (title: string) => analysis.items.find((i) => i.title.includes(title))!.id;
++
++const change = (itemId: string, value: string, kind: Change["kind"] = "option", sourceText = "1b"): Change => ({
++  itemId,
++  entryN: 1,
++  value,
++  kind,
++  sourceText,
++  confidence: "exact",
++});
++
++describe("diffVersions", () => {
++  it("lists added, changed and removed answers with titles", () => {
++    const prev = { answers: { [ids("Budget")]: "A price range: 2k to 3k", [ids("Number of pages")]: "1 page" } };
++    const next = { answers: { [ids("Budget")]: "A fixed amount: 20k", [ids("Hosting")]: "I arrange and pay for them" } };
++    const d = diffVersions(prev, next, analysis);
++    expect(d).toEqual([
++      { itemId: ids("Budget"), title: "Budget", from: "A price range: 2k to 3k", to: "A fixed amount: 20k" },
++      { itemId: ids("Number of pages"), title: "Number of pages", from: "1 page", to: null },
++      { itemId: ids("Hosting"), title: "Hosting and domain", from: null, to: "I arrange and pay for them" },
++    ]);
++  });
++
++  it("ignores unchanged answers and whitespace-only differences", () => {
++    const a = { answers: { i4: "20k" } };
++    expect(diffVersions(a, { answers: { i4: "  20k " } })).toEqual([]);
++    expect(diffVersions({ answers: {} }, { answers: { i4: "  " } })).toEqual([]);
++  });
++
++  it("falls back to the item id when no analysis is given", () => {
++    expect(diffVersions({ answers: {} }, { answers: { i4: "20k" } })).toEqual([{ itemId: "i4", title: "i4", from: null, to: "20k" }]);
++  });
++});
++
++describe("applyChanges", () => {
++  const v1 = initialVersion({}, {}, T0);
++
++  it("v1 is the state after analysis", () => {
++    expect(v1).toMatchObject({ id: "v1", label: "v1", answers: {}, sources: {}, createdAt: T0.toISOString() });
++    expect(v1.replyText).toBeUndefined();
++  });
++
++  it("writes accepted values into answers and sources and makes v2 with a what-changed list", () => {
++    const accepted = [change(ids("quickly"), "Within 1 week", "option", "1b"), change(ids("Number of pages"), "about 5 pages", "free", "3: about 5 pages")];
++    const r = applyChanges([v1], analysis, {}, {}, accepted, "1b\n3: about 5 pages", T1);
++    expect(r.created?.label).toBe("v2");
++    expect(r.versions.map((v) => v.label)).toEqual(["v1", "v2"]);
++    expect(r.answers).toEqual({ [ids("quickly")]: "Within 1 week", [ids("Number of pages")]: "about 5 pages" });
++    expect(r.sources).toEqual({ [ids("quickly")]: "option", [ids("Number of pages")]: "typed" });
++    expect(r.created?.replyText).toBe("1b\n3: about 5 pages");
++    expect(r.created?.changes).toEqual([
++      { itemId: ids("quickly"), title: "“quickly” (timing)", from: null, to: "Within 1 week", clientWords: "1b" },
++      { itemId: ids("Number of pages"), title: "Number of pages", from: null, to: "about 5 pages", clientWords: "3: about 5 pages" },
++    ]);
++  });
++
++  it("never changes an earlier version", () => {
++    const before = JSON.stringify(v1);
++    const r = applyChanges([v1], analysis, {}, {}, [change(ids("Budget"), "A fixed amount: 20k")], "2a 20k", T1);
++    expect(JSON.stringify(r.versions[0])).toBe(before);
++    expect(v1.answers).toEqual({});
++  });
++
++  it("makes no version when nothing is accepted or nothing would change", () => {
++    expect(applyChanges([v1], analysis, {}, {}, [], "x", T1).created).toBeUndefined();
++    const withBudget = applyChanges([v1], analysis, {}, {}, [change(ids("Budget"), "20k", "free")], "r", T1);
++    const again = applyChanges(withBudget.versions, analysis, withBudget.answers, withBudget.sources, [change(ids("Budget"), "20k", "free")], "r2", T2);
++    expect(again.created).toBeUndefined();
++    expect(again.versions).toHaveLength(2);
++  });
++
++  it("each applied merge makes the next version (v2, v3)", () => {
++    const a = applyChanges([v1], analysis, {}, {}, [change(ids("Budget"), "20k", "free")], "r1", T1);
++    const b = applyChanges(a.versions, analysis, a.answers, a.sources, [change(ids("Budget"), "A fixed amount: 25k", "option")], "r2", T2);
++    expect(b.versions.map((v) => v.label)).toEqual(["v1", "v2", "v3"]);
++    expect(b.created?.changes).toEqual([{ itemId: ids("Budget"), title: "Budget", from: "20k", to: "A fixed amount: 25k", clientWords: "1b" }]);
++    expect(b.sources[ids("Budget")]).toBe("option");
++  });
++});
++
++describe("planReply", () => {
++  it("pasting the same reply twice gives no new changes, even though the numbering moved", () => {
++    const views1 = applyAnswers(analysis, {}, {});
++    const entries1 = questionEntries(views1, "choices");
++    const reply = "1b 2a 20k 3: about 5 pages";
++    const v1 = initialVersion({}, {}, T0);
++
++    const first = planReply(reply, entries1, {}, [v1]);
++    expect(first.changes).toHaveLength(3);
++    const r = applyChanges([v1], analysis, {}, {}, first.changes, reply, T1);
++
++    // the answered points have dropped out of the message, so "1b" would now mean a different question
++    const entries2 = questionEntries(applyAnswers(analysis, r.answers, r.sources), "choices");
++    expect(parseReply(reply, entries2).changes.map((c) => c.itemId)).not.toEqual(first.changes.map((c) => c.itemId));
++
++    const second = planReply(reply, entries2, r.answers, r.versions);
++    expect(second.changes).toEqual([]);
++    expect(second.unmatched).toEqual([]);
++    expect(second.alreadyApplied).toBe("v2");
++    // the same reply with different spacing or case is the same reply
++    expect(planReply("  1B   2A 20K\n3: ABOUT 5 PAGES ", entries2, r.answers, r.versions).changes).toEqual([]);
++  });
++
++  it("leaves out proposals that equal what the brief already says", () => {
++    const entries = questionEntries(applyAnswers(analysis, {}, {}), "choices");
++    const answers = { [ids("quickly")]: "Within 1 week" };
++    const p = planReply("1b 3b", entries, answers, [initialVersion(answers, {}, T0)]);
++    expect(p.changes.map((c) => c.value)).toEqual(["3 to 5 pages"]);
++    expect(p.unchanged).toBe(1);
++  });
++
++  it("an empty reply proposes nothing", () => {
++    const p = planReply("   \n", [], {}, []);
++    expect(p).toEqual({ changes: [], unmatched: [], unchanged: 0 });
++  });
++
++  it("matches a late reply against the numbering of the version it answers", () => {
++    const v1 = initialVersion({}, {}, T0);
++    const r = applyChanges([v1], analysis, {}, {}, [change(ids("quickly"), "Within 1 week")], "1b", T1);
++    const oldEntries = entriesForVersion(analysis, v1);
++    const newEntries = entriesForVersion(analysis, currentVersion(r.versions)!);
++    expect(oldEntries.find((e) => e.n === 3)?.itemId).toBe(ids("Number of pages"));
++    expect(newEntries.find((e) => e.n === 3)?.itemId).not.toBe(ids("Number of pages"));
++    const late = planReply("3b", oldEntries, r.answers, r.versions);
++    expect(late.changes.map((c) => [c.itemId, c.value])).toEqual([[ids("Number of pages"), "3 to 5 pages"]]);
++  });
++});
++
++describe("restoreVersion", () => {
++  const build = () => {
++    const v1 = initialVersion({}, {}, T0);
++    const a = applyChanges([v1], analysis, {}, {}, [change(ids("Budget"), "A fixed amount: 20k")], "2a 20k", T1);
++    const b = applyChanges(a.versions, analysis, a.answers, a.sources, [change(ids("Number of pages"), "1 page")], "3a", T2);
++    return b;
++  };
++
++  it("restores the old answers as a NEW version and keeps the whole history", () => {
++    const b = build();
++    const snapshot = JSON.stringify(b.versions);
++    const r = restoreVersion(b.versions, "v2", analysis, T3);
++    expect(r.versions).toHaveLength(4);
++    expect(JSON.stringify(r.versions.slice(0, 3))).toBe(snapshot);
++    expect(r.created).toMatchObject({ id: "v4", label: "v4", restoredFrom: "v2" });
++    expect(r.answers).toEqual({ [ids("Budget")]: "A fixed amount: 20k" });
++    expect(r.sources).toEqual({ [ids("Budget")]: "option" });
++    expect(r.created?.changes).toEqual([{ itemId: ids("Number of pages"), title: "Number of pages", from: "1 page", to: null }]);
++  });
++
++  it("can restore back to v1 (no answers) and still keep every version", () => {
++    const r = restoreVersion(build().versions, "v1", analysis, T3);
++    expect(r.answers).toEqual({});
++    expect(r.versions.map((v) => v.label)).toEqual(["v1", "v2", "v3", "v4"]);
++    expect(r.versions[1].answers).toEqual({ [ids("Budget")]: "A fixed amount: 20k" });
++  });
++
++  it("the restored answers are a copy, so later edits never reach the old version", () => {
++    const r = restoreVersion(build().versions, "v2", analysis, T3);
++    r.answers[ids("Budget")] = "edited";
++    expect(r.versions[1].answers[ids("Budget")]).toBe("A fixed amount: 20k");
++  });
++
++  it("restoring the current version or an unknown one changes nothing", () => {
++    const b = build();
++    expect(restoreVersion(b.versions, "v3", analysis, T3).created).toBeUndefined();
++    expect(restoreVersion(b.versions, "v9", analysis, T3).versions).toHaveLength(3);
++  });
++});
++
++describe("settledCount", () => {
++  it("counts settled points before and after", () => {
++    const before = settledCount(analysis, {});
++    const after = settledCount(analysis, { [ids("Budget")]: "20k" });
++    expect(after.confirmed - before.confirmed).toBe(1);
++    expect(after.total).toBe(before.total);
++  });
++});
++
++describe("end to end: analyse, ask, reply, review, apply", () => {
++  it("turns a client reply into brief v2 with honest wording and counts", () => {
++    const a = analyze("Build a modern website quickly.");
++    const views1 = applyAnswers(a, {}, {});
++    const before = countByStatus(views1);
++    expect(before).toEqual({ confirmed: 1, unclear: 2, missing: 12 });
++
++    // the message the freelancer sends
++    const message = buildQuestions(views1, "choices");
++    expect(message).toContain("1. You said “quickly”: when do you need it by?");
++    const entries = questionEntries(views1, "choices");
++
++    // the client's reply: options, an option with a value, free text, a chatter line, and a question that does not exist
++    const reply = "Hi Sam!\n1b 2a 20k\n3: about 5 pages\n6c 99b\nThanks!";
++    const plan = planReply(reply, entries, {}, [initialVersion({}, {}, T0)]);
++    expect(plan.changes.map((c) => [c.entryN, c.value, c.kind, c.confidence])).toEqual([
++      [1, "Within 1 week", "option", "exact"],
++      [2, "A fixed amount: 20k", "option", "exact"],
++      [3, "about 5 pages", "free", "exact"],
++      [6, "Dark and techy", "option", "exact"],
++    ]);
++    expect(plan.unmatched.map((u) => u.sourceText)).toEqual(["99b"]);
++
++    // the user approves every change except the page count
++    const accepted = plan.changes.filter((c) => c.entryN !== 3);
++    const r = applyChanges([initialVersion({}, {}, T0)], a, {}, {}, accepted, reply, T1);
++    expect(r.created?.label).toBe("v2");
++    expect(r.created?.changes).toHaveLength(3);
++
++    const views2 = applyAnswers(a, r.answers, r.sources);
++    const after = countByStatus(views2);
++    expect(after).toEqual({ confirmed: 4, unclear: 0, missing: 11 });
++
++    const brief = buildBrief(a, views2, "v2");
++    expect(brief).toContain("# Project brief v2 (draft)");
++    expect(brief).toContain("Budget: A fixed amount: 20k (chosen by you from the options, not from the original request)");
++    expect(brief).toContain("Dark and techy (chosen by you from the options, not from the original request)");
++    expect(brief).toContain("Settled points: 4 of 15 (0 unclear, 11 missing)");
++    expect(brief).not.toContain("about 5 pages"); // not accepted, so not in the brief
++    // the client's own words are never presented as the original request
++    expect(brief).not.toMatch(/client wrote .*Within 1 week/);
++
++    // free text the user accepts later is labelled "added by you"
++    const r3 = applyChanges(r.versions, a, r.answers, r.sources, plan.changes.filter((c) => c.entryN === 3), "3: about 5 pages", T2);
++    expect(buildBrief(a, applyAnswers(a, r3.answers, r3.sources), "v3")).toContain("Number of pages: about 5 pages (added by you, not from the original request)");
++  });
++});
+diff --git a/src/versions.ts b/src/versions.ts
+new file mode 100644
+index 0000000..52bdebc
+--- /dev/null
++++ b/src/versions.ts
+@@ -0,0 +1,175 @@
++import type { Analysis } from "./types";
++import { applyAnswers, countByStatus, questionEntries } from "./exporters";
++import type { AnswerSources, Answers, QuestionEntry } from "./exporters";
++import { normalizeReply, parseReply } from "./merge";
++import type { Change, Unmatched } from "./merge";
++
++/**
++ * Version history. v1 is the state right after the analysis; every approved
++ * merge (or restore) adds the next version. Old versions are never changed or
++ * removed, so the history is a complete record of what the brief said and why.
++ */
++
++export interface DiffEntry {
++  itemId: string;
++  /** Title of the point, e.g. "Deadline" */
++  title: string;
++  /** Answer in the earlier version, or null when the point had none */
++  from: string | null;
++  /** Answer in the later version, or null when the answer was removed */
++  to: string | null;
++  /** The client's exact words, when the change came from a pasted reply */
++  clientWords?: string;
++}
++
++export interface Version {
++  id: string;
++  /** "v1", "v2", ... */
++  label: string;
++  /** ISO time the version was made */
++  createdAt: string;
++  answers: Answers;
++  sources: AnswerSources;
++  /** The pasted client reply this version was made from */
++  replyText?: string;
++  /** What changed compared with the version before it */
++  changes?: DiffEntry[];
++  /** Set when this version was made by restoring an older one */
++  restoredFrom?: string;
++}
++
++const copy = <T extends Record<string, string>>(o: T): T => ({ ...o });
++const clean = (a: Answers): Answers => Object.fromEntries(Object.entries(a).filter(([, v]) => v.trim()));
++
++/** v1: the state right after the analysis (or whatever has been answered by hand so far). */
++export function initialVersion(answers: Answers = {}, sources: AnswerSources = {}, now: Date = new Date()): Version {
++  return { id: "v1", label: "v1", createdAt: now.toISOString(), answers: copy(clean(answers)), sources: copy(sources) };
++}
++
++export const currentVersion = (versions: Version[]): Version | undefined => versions[versions.length - 1];
++
++export function findVersion(versions: Version[], id: string): Version | undefined {
++  return versions.find((v) => v.id === id);
++}
++
++/**
++ * The points whose answer differs between two versions.
++ * `analysis` supplies the titles; without it the item id is used.
++ */
++export function diffVersions(prev: Pick<Version, "answers">, next: Pick<Version, "answers">, analysis?: Pick<Analysis, "items">): DiffEntry[] {
++  const titles = new Map((analysis?.items ?? []).map((i) => [i.id, i.title]));
++  const ids = [...new Set([...titles.keys(), ...Object.keys(prev.answers), ...Object.keys(next.answers)])];
++  const out: DiffEntry[] = [];
++  for (const id of ids) {
++    const from = prev.answers[id]?.trim() || null;
++    const to = next.answers[id]?.trim() || null;
++    if (from === to) continue;
++    out.push({ itemId: id, title: titles.get(id) ?? id, from, to });
++  }
++  return out;
++}
++
++/** Settled points ("confirmed") for a set of answers. */
++export function settledCount(analysis: Analysis, answers: Answers, sources: AnswerSources = {}) {
++  const c = countByStatus(applyAnswers(analysis, answers, sources));
++  return { ...c, total: analysis.items.length };
++}
++
++/** The numbered questions as the client saw them in the message built from this version. */
++export function entriesForVersion(analysis: Analysis, version: Pick<Version, "answers" | "sources">): QuestionEntry[] {
++  return questionEntries(applyAnswers(analysis, version.answers, version.sources), "choices");
++}
++
++export interface ReviewPlan {
++  changes: Change[];
++  unmatched: Unmatched[];
++  /** Label of the version that already used this exact reply, when it was pasted before */
++  alreadyApplied?: string;
++  /** Proposed answers that equal what the brief already says, left out of `changes` */
++  unchanged: number;
++}
++
++/**
++ * Read a pasted reply and keep only what would actually change something.
++ * Pasting a reply that was already applied proposes nothing, even though the
++ * question numbers may have moved since (answered points drop out of the message).
++ */
++export function planReply(reply: string, entries: QuestionEntry[], answers: Answers, versions: Version[]): ReviewPlan {
++  const key = normalizeReply(reply);
++  if (!key) return { changes: [], unmatched: [], unchanged: 0 };
++  const seen = versions.find((v) => v.replyText && normalizeReply(v.replyText) === key);
++  if (seen) return { changes: [], unmatched: [], alreadyApplied: seen.label, unchanged: 0 };
++  const parsed = parseReply(reply, entries);
++  const changes = parsed.changes.filter((c) => (answers[c.itemId]?.trim() ?? "") !== c.value.trim());
++  return { changes, unmatched: parsed.unmatched, unchanged: parsed.changes.length - changes.length };
++}
++
++export interface ApplyResult {
++  versions: Version[];
++  answers: Answers;
++  sources: AnswerSources;
++  /** The new version, or undefined when nothing changed */
++  created?: Version;
++}
++
++/**
++ * Write the changes the user accepted into the answers and make the next version.
++ * Option answers are stored as "option" ("chosen by you from the options"), the client's
++ * own words as "typed" ("added by you"). With nothing to apply, nothing is created.
++ */
++export function applyChanges(
++  versions: Version[],
++  analysis: Analysis,
++  answers: Answers,
++  sources: AnswerSources,
++  accepted: Change[],
++  replyText: string,
++  now: Date = new Date(),
++): ApplyResult {
++  const nextAnswers: Answers = copy(answers);
++  const nextSources: AnswerSources = copy(sources);
++  const words = new Map<string, string>();
++  for (const c of accepted) {
++    const v = c.value.trim();
++    if (!v || (nextAnswers[c.itemId]?.trim() ?? "") === v) continue;
++    nextAnswers[c.itemId] = v;
++    nextSources[c.itemId] = c.kind === "option" ? "option" : "typed";
++    words.set(c.itemId, c.sourceText);
++  }
++  if (!words.size) return { versions, answers, sources };
++  // Compared with the last saved version, so hand edits made since then are listed honestly too
++  const base = currentVersion(versions);
++  const changes = diffVersions(base ?? { answers: {} }, { answers: nextAnswers }, analysis).map((d) => ({ ...d, clientWords: words.get(d.itemId) }));
++  const n = versions.length + 1;
++  const created: Version = {
++    id: `v${n}`,
++    label: `v${n}`,
++    createdAt: now.toISOString(),
++    answers: nextAnswers,
++    sources: nextSources,
++    replyText,
++    changes,
++  };
++  return { versions: [...versions, created], answers: nextAnswers, sources: nextSources, created };
++}
++
++/**
++ * Restore an older version. History is kept: the restore is a NEW version
++ * with the old answers, and every earlier version stays as it was.
++ */
++export function restoreVersion(versions: Version[], id: string, analysis: Analysis, now: Date = new Date()): ApplyResult {
++  const target = findVersion(versions, id);
++  const base = currentVersion(versions);
++  if (!target || !base || target.id === base.id) return { versions, answers: base?.answers ?? {}, sources: base?.sources ?? {} };
++  const n = versions.length + 1;
++  const created: Version = {
++    id: `v${n}`,
++    label: `v${n}`,
++    createdAt: now.toISOString(),
++    answers: copy(target.answers),
++    sources: copy(target.sources),
++    changes: diffVersions(base, target, analysis),
++    restoredFrom: target.label,
++  };
++  return { versions: [...versions, created], answers: created.answers, sources: created.sources, created };
++}
+-- 
+2.43.0
+
+
+From 29a9707a78626856d355fdf784bc21c585d495b7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 21:58:04 -0800
+Subject: [PATCH 3/4] Add answer merge and version history UI to the Questions
+ tab
+
+Client replied? card: paste, Find answers, then a review list where nothing
+is applied yet. Each change shows the point title, the proposed value, the
+client's exact words in a quote block and an Accept checkbox (ticked by
+default only when confidence is exact). Unmatched lines get a Could not
+match box. Select all/none and Apply N changes make the next version.
+What changed in vN panel (from -> to, settled points before and after),
+version history with a read-only view and Restore this version (history is
+kept), and Brief vN in the brief header. Mobile-safe at 390px.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VxuRSCTuf42KURXquJ4jS3
+---
+ src/App.tsx                      |  70 ++++++--
+ src/components/MergePanel.tsx    | 219 ++++++++++++++++++++++++
+ src/components/VersionPanels.tsx | 144 ++++++++++++++++
+ src/styles.css                   | 280 +++++++++++++++++++++++++++++++
+ src/versions.test.ts             |  14 +-
+ src/versions.ts                  |  10 ++
+ 6 files changed, 724 insertions(+), 13 deletions(-)
+ create mode 100644 src/components/MergePanel.tsx
+ create mode 100644 src/components/VersionPanels.tsx
+
+diff --git a/src/App.tsx b/src/App.tsx
+index 0600043..2d65881 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -3,6 +3,11 @@ import { analyze, PRIORITY_LABEL } from "./analyzer";
+ import { enhanceWithAi } from "./aiClient";
+ import { applyAnswers, buildBrief, buildChecklist, buildQuestions, copyText, countByStatus, downloadText } from "./exporters";
+ import { OptionPicker } from "./components/OptionPicker";
++import { MergePanel } from "./components/MergePanel";
++import { VersionPanels } from "./components/VersionPanels";
++import type { Change } from "./merge";
++import { applyChanges, currentVersion, initialVersion, isDirty, restoreVersion } from "./versions";
++import type { Version } from "./versions";
+ import type { AnswerSources, Answers, View } from "./exporters";
+ import { SAMPLES } from "./samples";
+ import type { Analysis, Status } from "./types";
+@@ -369,6 +374,8 @@ export default function App() {
+   const aiRun = useRef(0);
+   const [answers, setAnswers] = useState<Answers>({});
+   const [sources, setSources] = useState<AnswerSources>({});
++  const [versions, setVersions] = useState<Version[]>([]);
++  const [viewId, setViewId] = useState<string | null>(null);
+   const [qMode, setQMode] = useState<"choices" | "plain">("choices");
+   const [tab, setTab] = useState<Tab>("review");
+   const [viewMode, setViewMode] = useState<ViewMode>("cards");
+@@ -408,16 +415,19 @@ export default function App() {
+ 
+   const views = useMemo(() => (analysis ? applyAnswers(analysis, answers, sources) : []), [analysis, answers, sources]);
+   const counts = countByStatus(views);
++  const current = currentVersion(versions);
++  // "v2", or "v2 + your edits" when answers were typed by hand after the last version
++  const briefLabel = current ? (isDirty(current, answers, sources) ? `${current.label} + your edits` : current.label) : undefined;
+   const generated = useMemo(
+     () =>
+       analysis
+         ? {
+-            brief: buildBrief(analysis, views),
++            brief: buildBrief(analysis, views, briefLabel),
+             checklist: buildChecklist(analysis, views),
+             questions: buildQuestions(views, qMode),
+           }
+         : { brief: "", checklist: "", questions: "" },
+-    [analysis, views, qMode],
++    [analysis, views, qMode, briefLabel],
+   );
+ 
+   useEffect(() => {
+@@ -429,6 +439,8 @@ export default function App() {
+     if (t.length < 5) return;
+     setAnswers({});
+     setSources({});
++    setVersions([initialVersion()]);
++    setViewId(null);
+     setEdits({ brief: null, checklist: null, questions: null });
+     setActiveId(null);
+     setFilter("all");
+@@ -461,6 +473,8 @@ export default function App() {
+     setInput("");
+     setAnswers({});
+     setSources({});
++    setVersions([]);
++    setViewId(null);
+     setQuery("");
+     setConfirmedOpen(false);
+     setFilter("all");
+@@ -513,6 +527,33 @@ export default function App() {
+     }
+   };
+ 
++  /** The user has ticked the changes they accept: write them in and make the next version. */
++  const applyMerge = (accepted: Change[], replyText: string) => {
++    if (!analysis) return;
++    const r = applyChanges(versions, analysis, answers, sources, accepted, replyText);
++    if (!r.created) return;
++    setVersions(r.versions);
++    setAnswers(r.answers);
++    setSources(r.sources);
++    setViewId(null);
++    setConfirmedOpen(true);
++    setPetEvent({ mood: "happy", message: `Brief is now ${r.created.label}. ${r.created.changes?.length ?? 0} answers added from the client's reply.` });
++  };
++
++  const restore = (id: string) => {
++    if (!analysis) return;
++    const r = restoreVersion(versions, id, analysis);
++    if (!r.created) {
++      setViewId(null);
++      return;
++    }
++    setVersions(r.versions);
++    setAnswers(r.answers);
++    setSources(r.sources);
++    setViewId(null);
++    setPetEvent({ mood: "happy", message: `Restored ${r.created.restoredFrom} as ${r.created.label}. History is kept.` });
++  };
++
+   const handleNavigate = (dest: NavDestination) => {
+     if (dest === "compose") {
+       editRequest();
+@@ -632,7 +673,7 @@ export default function App() {
+           <header className="topbar">
+             <div className="topbar-left">
+               <span className="topbar-title">
+-                {analysis ? TAB_LABELS[tab] : "Dashboard"}
++                {analysis ? (tab === "brief" && briefLabel ? `Brief ${briefLabel}` : TAB_LABELS[tab]) : "Dashboard"}
+               </span>
+               {analysis && (
+                 <span className="topbar-chip">
+@@ -848,7 +889,7 @@ export default function App() {
+                 <div className="res-head">
+                   <div>
+                     <h1 id="res-h" tabIndex={-1} ref={headingRef}>
+-                      {TAB_LABELS[tab]}
++                      {tab === "brief" && briefLabel ? `Brief ${briefLabel}` : TAB_LABELS[tab]}
+                     </h1>
+                     <p className="caption">
+                       Project type:{" "}
+@@ -1161,14 +1202,17 @@ export default function App() {
+                       )}
+ 
+                       {tab === "brief" && (
+-                        <Editor
+-                          label="brief"
+-                          filename="brief.md"
+-                          generated={generated.brief}
+-                          value={edits.brief ?? generated.brief}
+-                          onChange={(v) => setEdits((e) => ({ ...e, brief: v }))}
+-                          onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
+-                        />
++                        <>
++                          <Editor
++                            label="brief"
++                            filename="brief.md"
++                            generated={generated.brief}
++                            value={edits.brief ?? generated.brief}
++                            onChange={(v) => setEdits((e) => ({ ...e, brief: v }))}
++                            onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
++                          />
++                          <VersionPanels analysis={analysis} versions={versions} viewId={viewId} onView={setViewId} onRestore={restore} quietWhenSingle />
++                        </>
+                       )}
+ 
+                       {tab === "checklist" && (
+@@ -1219,6 +1263,8 @@ export default function App() {
+                             onChange={(v) => setEdits((e) => ({ ...e, questions: v }))}
+                             onNotify={(msg) => setPetEvent({ mood: "happy", message: msg })}
+                           />
++                          <MergePanel analysis={analysis} versions={versions} answers={answers} sources={sources} onApply={applyMerge} />
++                          <VersionPanels analysis={analysis} versions={versions} viewId={viewId} onView={setViewId} onRestore={restore} />
+                         </>
+                       )}
+                     </div>
+diff --git a/src/components/MergePanel.tsx b/src/components/MergePanel.tsx
+new file mode 100644
+index 0000000..4d7f99e
+--- /dev/null
++++ b/src/components/MergePanel.tsx
+@@ -0,0 +1,219 @@
++import { useId, useMemo, useState } from "react";
++import type { Analysis } from "../types";
++import type { AnswerSources, Answers } from "../exporters";
++import type { Change } from "../merge";
++import { entriesForVersion, planReply } from "../versions";
++import type { ReviewPlan, Version } from "../versions";
++
++interface MergePanelProps {
++  analysis: Analysis;
++  versions: Version[];
++  answers: Answers;
++  sources: AnswerSources;
++  /** Called with only the changes the user accepted. The user approves every change. */
++  onApply: (accepted: Change[], replyText: string) => void;
++}
++
++/**
++ * "Client replied? Paste their answer".
++ * Finds the answers, shows each one with the client's exact words, and applies
++ * nothing until the user ticks it and presses Apply.
++ */
++export function MergePanel({ analysis, versions, answers, sources, onApply }: MergePanelProps) {
++  const uid = useId();
++  const [reply, setReply] = useState("");
++  const [against, setAgainst] = useState<string>("");
++  const [plan, setPlan] = useState<ReviewPlan | null>(null);
++  const [checked, setChecked] = useState<Set<string>>(new Set());
++  const [done, setDone] = useState("");
++
++  const latest = versions[versions.length - 1];
++  const matchVersion = versions.find((v) => v.id === against) ?? latest;
++  const titleOf = useMemo(() => new Map(analysis.items.map((i) => [i.id, i.title])), [analysis]);
++
++  const find = () => {
++    if (!matchVersion) return;
++    setDone("");
++    const p = planReply(reply, entriesForVersion(analysis, matchVersion), answers, versions);
++    setPlan(p);
++    // Only readings the tool is sure about start ticked
++    setChecked(new Set(p.changes.filter((c) => c.confidence === "exact").map((c) => c.itemId)));
++  };
++
++  const toggle = (id: string) =>
++    setChecked((s) => {
++      const n = new Set(s);
++      if (n.has(id)) n.delete(id);
++      else n.add(id);
++      return n;
++    });
++
++  const accepted = plan ? plan.changes.filter((c) => checked.has(c.itemId)) : [];
++
++  const apply = () => {
++    if (!plan || !accepted.length) return;
++    const n = accepted.length;
++    onApply(accepted, reply);
++    setPlan(null);
++    setChecked(new Set());
++    setReply("");
++    setDone(`Applied ${n} change${n === 1 ? "" : "s"}. The brief is now a new version.`);
++  };
++
++  const noOpenQuestions = matchVersion ? entriesForVersion(analysis, matchVersion).length === 0 : true;
++
++  return (
++    <section className="merge-card" aria-labelledby={`${uid}-h`}>
++      <h2 className="section-title" id={`${uid}-h`}>
++        Client replied? Paste their answer
++      </h2>
++      <p className="muted">
++        Paste a short reply such as <code>1b 2a 3: 15 Dec</code>. You review every proposed change first; nothing is applied until you press Apply.
++      </p>
++
++      {versions.length > 1 && (
++        <div className="merge-field">
++          <label htmlFor={`${uid}-against`} className="merge-label">
++            Question numbers come from the message of
++          </label>
++          <select id={`${uid}-against`} className="merge-select" value={matchVersion?.id ?? ""} onChange={(e) => { setAgainst(e.target.value); setPlan(null); }}>
++            {[...versions].reverse().map((v) => (
++              <option key={v.id} value={v.id}>
++                {v.label}
++                {v.id === latest?.id ? " (current)" : ""}
++              </option>
++            ))}
++          </select>
++          <span className="caption">Answered points drop out of the message, so numbers shift. Pick the version whose message you sent.</span>
++        </div>
++      )}
++
++      <label htmlFor={`${uid}-reply`} className="merge-label">
++        Client’s reply
++      </label>
++      <textarea
++        id={`${uid}-reply`}
++        className="merge-input"
++        rows={4}
++        value={reply}
++        onChange={(e) => {
++          setReply(e.target.value);
++          setPlan(null);
++          setDone("");
++        }}
++        placeholder={"1b 2a 3: 15 Dec"}
++        spellCheck={false}
++      />
++      <div className="btn-row">
++        <button type="button" className="btn btn-primary btn-small" onClick={find} disabled={!reply.trim()}>
++          Find answers
++        </button>
++        {reply && (
++          <button
++            type="button"
++            className="btn btn-secondary btn-small"
++            onClick={() => {
++              setReply("");
++              setPlan(null);
++              setDone("");
++            }}
++          >
++            Clear
++          </button>
++        )}
++      </div>
++      <p className="caption merge-privacy">Matching happens in this browser. Nothing leaves the browser for this feature: there are no network calls.</p>
++
++      <div role="status" aria-live="polite" className="merge-status">
++        {done && <p className="merge-done">{done}</p>}
++        {plan && plan.alreadyApplied && (
++          <p className="merge-info">This reply was already applied in {plan.alreadyApplied}, so there is nothing new to add.</p>
++        )}
++        {plan && !plan.alreadyApplied && noOpenQuestions && (
++          <p className="merge-info">That version has no open questions, so there is nothing to match against.</p>
++        )}
++        {plan && !plan.alreadyApplied && !noOpenQuestions && plan.changes.length === 0 && plan.unmatched.length === 0 && (
++          <p className="merge-info">
++            {plan.unchanged > 0
++              ? "Every answer in that reply is already in the brief."
++              : "No answers found. Use the number and letter from the message, for example 1b 2a 3: 15 Dec."}
++          </p>
++        )}
++      </div>
++
++      {plan && plan.changes.length > 0 && (
++        <fieldset className="merge-review">
++          <legend className="merge-legend">
++            Proposed changes ({plan.changes.length}). Nothing is applied yet.
++          </legend>
++          <div className="btn-row">
++            <button type="button" className="btn btn-pill btn-small" onClick={() => setChecked(new Set(plan.changes.map((c) => c.itemId)))}>
++              Select all
++            </button>
++            <button type="button" className="btn btn-pill btn-small" onClick={() => setChecked(new Set())}>
++              Select none
++            </button>
++            <span className="caption">
++              {accepted.length} of {plan.changes.length} selected
++            </span>
++          </div>
++          <ul className="merge-list">
++            {plan.changes.map((c) => {
++              const id = `${uid}-c-${c.itemId}`;
++              const current = answers[c.itemId]?.trim();
++              return (
++                <li key={c.itemId} className={`merge-item${checked.has(c.itemId) ? " is-checked" : ""}`}>
++                  <div className="merge-item-top">
++                    <label htmlFor={id} className="merge-accept">
++                      <input id={id} type="checkbox" checked={checked.has(c.itemId)} onChange={() => toggle(c.itemId)} />
++                      <span>Accept</span>
++                    </label>
++                    <span className="merge-title">
++                      Q{c.entryN} · {titleOf.get(c.itemId) ?? c.itemId}
++                    </span>
++                    {c.confidence === "check" && <span className="merge-flag">Check this one</span>}
++                  </div>
++                  <p className="merge-value">
++                    <span className="merge-value-label">Proposed answer</span>
++                    <strong>{c.value}</strong>
++                    <span className="caption">{c.kind === "option" ? " (one of the offered options)" : " (the client’s own words)"}</span>
++                  </p>
++                  {current && (
++                    <p className="caption">
++                      Replaces: <s>{current}</s>
++                    </p>
++                  )}
++                  <blockquote className="quote merge-quote">
++                    <span className="merge-quote-label">Client wrote</span> “{c.sourceText}”
++                  </blockquote>
++                  {c.note && <p className="caption merge-note">{c.note}</p>}
++                </li>
++              );
++            })}
++          </ul>
++          <div className="btn-row">
++            <button type="button" className="btn btn-primary" onClick={apply} disabled={accepted.length === 0}>
++              Apply {accepted.length} change{accepted.length === 1 ? "" : "s"}
++            </button>
++            <span className="caption">Applied answers are labelled “chosen by you from the options” or “added by you”.</span>
++          </div>
++        </fieldset>
++      )}
++
++      {plan && plan.unmatched.length > 0 && (
++        <div className="merge-unmatched" role="group" aria-label="Could not match">
++          <h3 className="merge-sub">Could not match ({plan.unmatched.length})</h3>
++          <p className="caption">Nothing was guessed for these. Add them by hand on the Review tab if you want them in the brief.</p>
++          <ul className="merge-list">
++            {plan.unmatched.map((u, i) => (
++              <li key={`${i}-${u.sourceText}`} className="merge-item">
++                <blockquote className="quote merge-quote">“{u.sourceText}”</blockquote>
++                <p className="caption merge-note">{u.reason}</p>
++              </li>
++            ))}
++          </ul>
++        </div>
++      )}
++    </section>
++  );
++}
+diff --git a/src/components/VersionPanels.tsx b/src/components/VersionPanels.tsx
+new file mode 100644
+index 0000000..334a90d
+--- /dev/null
++++ b/src/components/VersionPanels.tsx
+@@ -0,0 +1,144 @@
++import { useId } from "react";
++import type { Analysis } from "../types";
++import { applyAnswers, buildBrief } from "../exporters";
++import { settledCount } from "../versions";
++import type { Version } from "../versions";
++
++const when = (iso: string) => {
++  const d = new Date(iso);
++  return Number.isNaN(d.getTime()) ? "" : d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
++};
++
++interface Props {
++  analysis: Analysis;
++  versions: Version[];
++  /** The version being looked at, or null for the newest */
++  viewId: string | null;
++  onView: (id: string | null) => void;
++  onRestore: (id: string) => void;
++  /** Hide the "only v1" hint (used on the Brief tab) */
++  quietWhenSingle?: boolean;
++}
++
++/** "What changed in vN" and the version history with a read-only view and Restore. */
++export function VersionPanels({ analysis, versions, viewId, onView, onRestore, quietWhenSingle }: Props) {
++  const uid = useId();
++  const latest = versions[versions.length - 1];
++  if (!latest) return null;
++  if (versions.length === 1 && quietWhenSingle) return null;
++
++  const shown = versions.find((v) => v.id === viewId) ?? latest;
++  const idx = versions.indexOf(shown);
++  const prev = idx > 0 ? versions[idx - 1] : undefined;
++  const before = prev ? settledCount(analysis, prev.answers, prev.sources) : null;
++  const after = settledCount(analysis, shown.answers, shown.sources);
++  const viewingOld = shown.id !== latest.id;
++
++  return (
++    <div className="versions">
++      {prev && (
++        <section className="changed-card" aria-labelledby={`${uid}-ch`}>
++          <h2 className="section-title" id={`${uid}-ch`}>
++            What changed in {shown.label}
++          </h2>
++          <p className="changed-settled">
++            Settled points: <strong>{before!.confirmed} of {before!.total}</strong> in {prev.label}
++            <span aria-hidden="true"> → </span>
++            <span className="sr"> to </span>
++            <strong>{after.confirmed} of {after.total}</strong> in {shown.label}
++            <span className="caption"> ({after.unclear} unclear, {after.missing} missing)</span>
++          </p>
++          {shown.restoredFrom && <p className="caption">{shown.label} is a restore of {shown.restoredFrom}. Earlier versions are all still in the history.</p>}
++          {shown.changes && shown.changes.length > 0 ? (
++            <ul className="changed-list">
++              {shown.changes.map((c) => (
++                <li key={c.itemId} className="changed-row">
++                  <span className="changed-title">{c.title}</span>
++                  <span className="changed-diff">
++                    <span className={c.from ? "changed-from" : "changed-none"}>{c.from ?? "Not answered"}</span>
++                    <span aria-hidden="true"> → </span>
++                    <span className="sr"> changed to </span>
++                    <strong className="changed-to">{c.to ?? "Removed"}</strong>
++                  </span>
++                  {c.clientWords && <span className="caption">Client wrote “{c.clientWords}”</span>}
++                </li>
++              ))}
++            </ul>
++          ) : (
++            <p className="muted">No answers differ from {prev.label}.</p>
++          )}
++        </section>
++      )}
++
++      <section className="history-card" aria-labelledby={`${uid}-hi`}>
++        <h2 className="section-title" id={`${uid}-hi`}>
++          Version history
++        </h2>
++        {versions.length === 1 && <p className="muted">Only v1 so far. Apply a client reply above and the brief becomes v2. Every version is kept.</p>}
++        <ol className="history-list">
++          {[...versions].reverse().map((v) => {
++            const isLatest = v.id === latest.id;
++            const isShown = v.id === shown.id;
++            const n = v.changes?.length ?? 0;
++            return (
++              <li key={v.id} className={`history-row${isShown ? " is-shown" : ""}`}>
++                <div className="history-info">
++                  <strong>{v.label}</strong>
++                  {isLatest && <span className="history-current">Current</span>}
++                  <span className="caption">
++                    {v.restoredFrom ? `Restored from ${v.restoredFrom}` : v.id === "v1" ? "Starting point" : `${n} change${n === 1 ? "" : "s"} from a client reply`}
++                    {when(v.createdAt) ? ` · ${when(v.createdAt)}` : ""}
++                  </span>
++                </div>
++                <div className="btn-row">
++                  <button
++                    type="button"
++                    className="btn btn-secondary btn-small"
++                    aria-pressed={isShown}
++                    aria-label={`View ${v.label}`}
++                    onClick={() => onView(isLatest ? null : v.id)}
++                  >
++                    View
++                  </button>
++                  {!isLatest && (
++                    <button type="button" className="btn btn-secondary btn-small" aria-label={`Restore ${v.label}`} onClick={() => onRestore(v.id)}>
++                      Restore this version
++                    </button>
++                  )}
++                </div>
++              </li>
++            );
++          })}
++        </ol>
++
++        <h3 className="merge-sub" id={`${uid}-ro`}>
++          {shown.label} brief {viewingOld ? "(read-only)" : "(current, read-only here)"}
++        </h3>
++        {viewingOld && (
++          <p className="caption">
++            You are looking at an older version. Restoring it makes a new version with these answers; nothing is deleted.
++          </p>
++        )}
++        <label htmlFor={`${uid}-view`} className="sr">
++          Brief {shown.label}, read-only
++        </label>
++        <textarea
++          id={`${uid}-view`}
++          className="editor-area version-brief"
++          readOnly
++          value={buildBrief(analysis, applyAnswers(analysis, shown.answers, shown.sources), shown.label)}
++        />
++        {viewingOld && (
++          <div className="btn-row">
++            <button type="button" className="btn btn-primary btn-small" onClick={() => onRestore(shown.id)}>
++              Restore this version
++            </button>
++            <button type="button" className="btn btn-secondary btn-small" onClick={() => onView(null)}>
++              Back to the current version
++            </button>
++          </div>
++        )}
++      </section>
++    </div>
++  );
++}
+diff --git a/src/styles.css b/src/styles.css
+index f08e8b7..dba6b78 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -2449,3 +2449,283 @@ h1 {
+ .ai-pill{font-size:12px;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid var(--border-strong);background:var(--accent-soft);color:var(--accent-text)}
+ .ai-status{display:block}
+ .start-row{flex-wrap:wrap;gap:12px}
++
++/* ---- Answer merge + version history ---- */
++.merge-card,
++.changed-card,
++.history-card {
++  margin-top: 20px;
++  padding: 16px;
++  border: 1px solid var(--border-strong);
++  border-radius: var(--radius-md);
++  background: var(--surface);
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  min-width: 0;
++}
++.merge-card code {
++  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
++  background: var(--surface-subtle);
++  border-radius: 6px;
++  padding: 1px 6px;
++  font-size: 13px;
++}
++.merge-label {
++  font-size: 13px;
++  font-weight: 700;
++  color: var(--muted);
++}
++.merge-field {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++.merge-select,
++.merge-input {
++  width: 100%;
++  max-width: 100%;
++  border: 1px solid var(--border-strong);
++  border-radius: var(--radius-sm);
++  background: var(--bg);
++  color: var(--text);
++  font: inherit;
++  font-size: 15px;
++  padding: 10px 12px;
++}
++.merge-input {
++  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
++  font-size: 14px;
++  line-height: 1.5;
++  resize: vertical;
++}
++.merge-select:focus,
++.merge-input:focus {
++  outline: 2px solid var(--accent-text);
++  outline-offset: 1px;
++  background: var(--surface);
++}
++.merge-privacy {
++  margin: 0;
++}
++.merge-status {
++  min-height: 0;
++}
++.merge-status p {
++  margin: 0;
++  padding: 8px 12px;
++  border-radius: var(--radius-sm);
++  font-size: 14px;
++}
++.merge-done {
++  background: var(--user-bg);
++  color: var(--user-text);
++  font-weight: 600;
++}
++.merge-info {
++  background: var(--surface-subtle);
++  color: var(--text);
++}
++.merge-review {
++  margin: 0;
++  padding: 12px;
++  min-width: 0;
++  border: 1px solid var(--border);
++  border-radius: var(--radius-sm);
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++}
++.merge-legend {
++  padding: 0 6px;
++  font-size: 14px;
++  font-weight: 700;
++}
++.merge-list {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++}
++.merge-item {
++  border: 1px solid var(--border);
++  border-radius: var(--radius-sm);
++  background: var(--surface);
++  padding: 10px 12px;
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  min-width: 0;
++}
++.merge-item.is-checked {
++  border-color: var(--user-line);
++  background: var(--user-hover);
++}
++.merge-item-top {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 8px 12px;
++}
++.merge-accept {
++  display: inline-flex;
++  align-items: center;
++  gap: 8px;
++  font-weight: 700;
++  font-size: 14px;
++  cursor: pointer;
++  min-height: 32px;
++}
++.merge-accept input {
++  width: 20px;
++  height: 20px;
++  accent-color: var(--accent-text);
++}
++.merge-title {
++  font-weight: 700;
++  font-size: 14px;
++  overflow-wrap: anywhere;
++  min-width: 0;
++}
++.merge-flag {
++  font-size: 12px;
++  font-weight: 700;
++  padding: 2px 8px;
++  border-radius: 999px;
++  background: var(--unclear-bg);
++  color: var(--unclear-text);
++  border: 1px solid var(--unclear-line);
++}
++.merge-value {
++  margin: 0;
++  display: flex;
++  flex-wrap: wrap;
++  align-items: baseline;
++  gap: 2px 8px;
++  font-size: 15px;
++  overflow-wrap: anywhere;
++}
++.merge-value-label,
++.merge-quote-label {
++  font-size: 12px;
++  font-weight: 700;
++  font-style: normal;
++  text-transform: uppercase;
++  letter-spacing: 0.03em;
++  color: var(--muted);
++}
++.merge-quote {
++  margin: 0;
++  overflow-wrap: anywhere;
++  white-space: pre-wrap;
++}
++.merge-note {
++  margin: 0;
++}
++.merge-sub {
++  margin: 4px 0 0;
++  font-size: 15px;
++}
++.merge-unmatched {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 12px;
++  border: 1px dashed var(--missing-line);
++  border-radius: var(--radius-sm);
++  background: var(--missing-hover);
++}
++.versions {
++  display: flex;
++  flex-direction: column;
++}
++.changed-settled {
++  margin: 0;
++  font-size: 15px;
++}
++.changed-list,
++.history-list {
++  list-style: none;
++  margin: 0;
++  padding: 0;
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++}
++.changed-row {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++  padding: 8px 12px;
++  border-left: 3px solid var(--user-line);
++  background: var(--surface-subtle);
++  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
++  overflow-wrap: anywhere;
++}
++.changed-title {
++  font-size: 13px;
++  font-weight: 700;
++  color: var(--muted);
++}
++.changed-from {
++  color: var(--muted);
++  text-decoration: line-through;
++}
++.changed-none {
++  color: var(--muted);
++  font-style: italic;
++}
++.history-row {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  flex-wrap: wrap;
++  gap: 8px 12px;
++  padding: 8px 12px;
++  border: 1px solid var(--border);
++  border-radius: var(--radius-sm);
++}
++.history-row.is-shown {
++  border-color: var(--accent-text);
++  background: var(--accent-soft);
++}
++.history-info {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: baseline;
++  gap: 2px 10px;
++  min-width: 0;
++}
++.history-current {
++  font-size: 12px;
++  font-weight: 700;
++  padding: 1px 8px;
++  border-radius: 999px;
++  background: var(--confirmed-bg);
++  color: var(--confirmed-text);
++}
++.version-brief {
++  min-height: 280px;
++}
++.merge-card button:focus-visible,
++.history-card button:focus-visible,
++.merge-accept input:focus-visible {
++  outline: 2px solid var(--accent-text);
++  outline-offset: 2px;
++}
++@media (max-width: 640px) {
++  .merge-card,
++  .changed-card,
++  .history-card {
++    padding: 12px;
++  }
++  .merge-review {
++    padding: 8px;
++  }
++  .merge-card .btn-row .btn,
++  .history-card .btn-row .btn {
++    white-space: normal;
++  }
++}
+diff --git a/src/versions.test.ts b/src/versions.test.ts
+index 1e99193..817ab6f 100644
+--- a/src/versions.test.ts
++++ b/src/versions.test.ts
+@@ -3,7 +3,7 @@ import { analyze } from "./analyzer";
+ import { applyAnswers, buildBrief, buildQuestions, countByStatus, questionEntries } from "./exporters";
+ import { parseReply } from "./merge";
+ import type { Change } from "./merge";
+-import { applyChanges, currentVersion, diffVersions, entriesForVersion, initialVersion, planReply, restoreVersion, settledCount } from "./versions";
++import { applyChanges, currentVersion, diffVersions, entriesForVersion, initialVersion, isDirty, planReply, restoreVersion, settledCount } from "./versions";
+ import type { Version } from "./versions";
+ 
+ const T0 = new Date("2026-12-13T10:00:00.000Z");
+@@ -236,3 +236,15 @@ describe("end to end: analyse, ask, reply, review, apply", () => {
+     expect(buildBrief(a, applyAnswers(a, r3.answers, r3.sources), "v3")).toContain("Number of pages: about 5 pages (added by you, not from the original request)");
+   });
+ });
++
++describe("isDirty", () => {
++  it("is false when the live answers equal the version, true after a hand edit", () => {
++    const v = { answers: { i4: "20k" }, sources: { i4: "typed" as const } };
++    expect(isDirty(v, { i4: "20k" }, { i4: "typed" })).toBe(false);
++    expect(isDirty(v, { i4: " 20k " }, { i4: "typed" })).toBe(false);
++    expect(isDirty(v, { i4: "25k" }, { i4: "typed" })).toBe(true);
++    expect(isDirty(v, { i4: "20k" }, { i4: "option" })).toBe(true);
++    expect(isDirty(v, { i4: "20k", i5: "1 page" }, { i4: "typed", i5: "option" })).toBe(true);
++    expect(isDirty(undefined, {}, {})).toBe(true);
++  });
++});
+diff --git a/src/versions.ts b/src/versions.ts
+index 52bdebc..9a242ff 100644
+--- a/src/versions.ts
++++ b/src/versions.ts
+@@ -173,3 +173,13 @@ export function restoreVersion(versions: Version[], id: string, analysis: Analys
+   };
+   return { versions: [...versions, created], answers: created.answers, sources: created.sources, created };
+ }
++
++const sameMap = (a: Record<string, string>, b: Record<string, string>) => {
++  const ka = Object.keys(a).filter((k) => a[k]?.trim());
++  const kb = Object.keys(b).filter((k) => b[k]?.trim());
++  return ka.length === kb.length && ka.every((k) => a[k].trim() === b[k]?.trim());
++};
++
++/** True when the live answers differ from a saved version (for example after typing an answer by hand). */
++export const isDirty = (version: Pick<Version, "answers" | "sources"> | undefined, answers: Answers, sources: AnswerSources): boolean =>
++  !version || !sameMap(version.answers, answers) || !sameMap(version.sources, Object.fromEntries(Object.entries(sources).filter(([k]) => answers[k]?.trim())));
+-- 
+2.43.0
+
+
+From aa69a08eff5a3ce299114ccb0a752431bbaae9bc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 21:59:28 -0800
+Subject: [PATCH 4/4] Persist the session in localStorage
+ (briefready.session.v1)
+
+Stores analysis, answers, sources and every version. Restored on refresh,
+validated on read (including that every stored quote still matches the
+request text word for word), every read and write wrapped in try/catch,
+cleared by New request. Privacy notes updated: nothing leaves the browser
+for this feature and the session is kept only in this browser.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VxuRSCTuf42KURXquJ4jS3
+---
+ src/App.tsx                   |  23 +++++---
+ src/components/MergePanel.tsx |   2 +-
+ src/session.test.ts           | 100 ++++++++++++++++++++++++++++++++++
+ src/session.ts                |  99 +++++++++++++++++++++++++++++++++
+ 4 files changed, 216 insertions(+), 8 deletions(-)
+ create mode 100644 src/session.test.ts
+ create mode 100644 src/session.ts
+
+diff --git a/src/App.tsx b/src/App.tsx
+index 2d65881..50170cb 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -8,6 +8,7 @@ import { VersionPanels } from "./components/VersionPanels";
+ import type { Change } from "./merge";
+ import { applyChanges, currentVersion, initialVersion, isDirty, restoreVersion } from "./versions";
+ import type { Version } from "./versions";
++import { clearSession, loadSession, saveSession } from "./session";
+ import type { AnswerSources, Answers, View } from "./exporters";
+ import { SAMPLES } from "./samples";
+ import type { Analysis, Status } from "./types";
+@@ -367,16 +368,18 @@ function Editor({
+ }
+ 
+ export default function App() {
+-  const [input, setInput] = useState("");
+-  const [analysis, setAnalysis] = useState<Analysis | null>(null);
++  // A refresh restores the last session from this browser's localStorage (nothing is sent anywhere)
++  const [restored] = useState(() => loadSession());
++  const [input, setInput] = useState(restored?.analysis.text ?? "");
++  const [analysis, setAnalysis] = useState<Analysis | null>(restored?.analysis ?? null);
+   const [aiOn, setAiOn] = useState(true);
+   const [aiBusy, setAiBusy] = useState(false);
+   const aiRun = useRef(0);
+-  const [answers, setAnswers] = useState<Answers>({});
+-  const [sources, setSources] = useState<AnswerSources>({});
+-  const [versions, setVersions] = useState<Version[]>([]);
++  const [answers, setAnswers] = useState<Answers>(restored?.answers ?? {});
++  const [sources, setSources] = useState<AnswerSources>(restored?.sources ?? {});
++  const [versions, setVersions] = useState<Version[]>(restored?.versions ?? []);
+   const [viewId, setViewId] = useState<string | null>(null);
+-  const [qMode, setQMode] = useState<"choices" | "plain">("choices");
++  const [qMode, setQMode] = useState<"choices" | "plain">(restored?.qMode ?? "choices");
+   const [tab, setTab] = useState<Tab>("review");
+   const [viewMode, setViewMode] = useState<ViewMode>("cards");
+   const [showCharts, setShowCharts] = useState(true);
+@@ -434,6 +437,11 @@ export default function App() {
+     if (analysis) headingRef.current?.focus();
+   }, [analysis]);
+ 
++  // Keep the session in this browser. Only "New request" clears it, so "Edit request" never loses work.
++  useEffect(() => {
++    if (analysis) saveSession({ analysis, answers, sources, versions, qMode });
++  }, [analysis, answers, sources, versions, qMode]);
++
+   const runWithText = (raw: string) => {
+     const t = raw.trim();
+     if (t.length < 5) return;
+@@ -467,6 +475,7 @@ export default function App() {
+   const run = () => runWithText(input);
+ 
+   const reset = () => {
++    clearSession();
+     aiRun.current++;
+     setAiBusy(false);
+     setAnalysis(null);
+@@ -882,7 +891,7 @@ export default function App() {
+                   </div>
+                 </div>
+ 
+-                <p className="privacy">Nothing is stored. With “AI assist” off, your text stays in this browser. With it on, the text is sent once to IBM watsonx.ai to find extra points.</p>
++                <p className="privacy">Nothing is stored on a server. Your current session (request, answers and versions) is kept only in this browser so a refresh does not lose it; “New request” clears it. With “AI assist” off, your text stays in this browser. With it on, the text is sent once to IBM watsonx.ai to find extra points.</p>
+               </section>
+             ) : (
+               <section className="results-layout" aria-labelledby="res-h">
+diff --git a/src/components/MergePanel.tsx b/src/components/MergePanel.tsx
+index 4d7f99e..d8034fb 100644
+--- a/src/components/MergePanel.tsx
++++ b/src/components/MergePanel.tsx
+@@ -122,7 +122,7 @@ export function MergePanel({ analysis, versions, answers, sources, onApply }: Me
+           </button>
+         )}
+       </div>
+-      <p className="caption merge-privacy">Matching happens in this browser. Nothing leaves the browser for this feature: there are no network calls.</p>
++      <p className="caption merge-privacy">Matching happens in this browser. Nothing leaves the browser for this feature: there are no network calls. Your answers and versions are kept only in this browser’s local storage until you press “New request”.</p>
+ 
+       <div role="status" aria-live="polite" className="merge-status">
+         {done && <p className="merge-done">{done}</p>}
+diff --git a/src/session.test.ts b/src/session.test.ts
+new file mode 100644
+index 0000000..204e006
+--- /dev/null
++++ b/src/session.test.ts
+@@ -0,0 +1,100 @@
++import { describe, expect, it } from "vitest";
++import { analyze } from "./analyzer";
++import { applyChanges, initialVersion, restoreVersion } from "./versions";
++import { clearSession, loadSession, parseSession, saveSession, SESSION_KEY } from "./session";
++import type { Session } from "./session";
++
++const memory = () => {
++  const m = new Map<string, string>();
++  return {
++    m,
++    getItem: (k: string) => (m.has(k) ? m.get(k)! : null),
++    setItem: (k: string, v: string) => void m.set(k, v),
++    removeItem: (k: string) => void m.delete(k),
++  };
++};
++
++const analysis = analyze("Build a modern website quickly.");
++const budget = analysis.items.find((i) => i.title === "Budget")!.id;
++
++const makeSession = (): Session => {
++  const v1 = initialVersion({}, {}, new Date("2026-12-13T10:00:00Z"));
++  const r = applyChanges([v1], analysis, {}, {}, [{ itemId: budget, entryN: 2, value: "A fixed amount: 20k", kind: "option", sourceText: "2a 20k", confidence: "exact" }], "2a 20k", new Date("2026-12-13T11:00:00Z"));
++  const back = restoreVersion(r.versions, "v1", analysis, new Date("2026-12-13T12:00:00Z"));
++  return { analysis, answers: back.answers, sources: back.sources, versions: back.versions, qMode: "choices" };
++};
++
++describe("session storage", () => {
++  it("uses the key briefready.session.v1", () => {
++    expect(SESSION_KEY).toBe("briefready.session.v1");
++    const s = memory();
++    expect(saveSession(makeSession(), s)).toBe(true);
++    expect([...s.m.keys()]).toEqual(["briefready.session.v1"]);
++  });
++
++  it("restores analysis, answers, sources and every version after a refresh", () => {
++    const s = memory();
++    const before = makeSession();
++    saveSession(before, s);
++    const after = loadSession(s)!;
++    expect(after.analysis).toEqual(before.analysis);
++    expect(after.versions.map((v) => v.label)).toEqual(["v1", "v2", "v3"]);
++    expect(after.versions[1].answers).toEqual({ [budget]: "A fixed amount: 20k" });
++    expect(after.versions[1].sources).toEqual({ [budget]: "option" });
++    expect(after.versions[1].replyText).toBe("2a 20k");
++    expect(after.versions[2].restoredFrom).toBe("v1");
++    expect(after.answers).toEqual({});
++  });
++
++  it("New request clears it", () => {
++    const s = memory();
++    saveSession(makeSession(), s);
++    clearSession(s);
++    expect(s.m.size).toBe(0);
++    expect(loadSession(s)).toBeNull();
++  });
++
++  it("empty or missing storage gives no session", () => {
++    expect(loadSession(memory())).toBeNull();
++    expect(loadSession(null)).toBeNull();
++    expect(loadSession()).toBeNull(); // no window in the test environment
++  });
++
++  it("never throws when storage throws", () => {
++    const boom = {
++      getItem: () => {
++        throw new Error("blocked");
++      },
++      setItem: () => {
++        throw new Error("quota");
++      },
++      removeItem: () => {
++        throw new Error("blocked");
++      },
++    };
++    expect(loadSession(boom)).toBeNull();
++    expect(saveSession(makeSession(), boom)).toBe(false);
++    expect(() => clearSession(boom)).not.toThrow();
++  });
++
++  it("ignores corrupt or unexpected data", () => {
++    for (const raw of ["", "{", "null", "[]", '{"analysis":1}', '{"analysis":{"text":"x","projectType":"Web","items":[],"quoteCheck":{}},"answers":{"i1":5},"sources":{},"versions":[]}']) {
++      expect(parseSession(raw), raw).toBeNull();
++    }
++  });
++
++  it("rejects a session whose quotes no longer match the request text", () => {
++    const s = makeSession();
++    const tampered = JSON.parse(JSON.stringify(s));
++    const item = tampered.analysis.items.find((i: { quotes: unknown[] }) => i.quotes.length);
++    item.quotes[0].text = "something the client never wrote";
++    expect(parseSession(JSON.stringify(tampered))).toBeNull();
++  });
++
++  it("starts a v1 when versions are missing", () => {
++    const s = makeSession();
++    const p = parseSession(JSON.stringify({ ...s, versions: [], answers: { [budget]: "20k" }, sources: { [budget]: "typed" } }))!;
++    expect(p.versions).toHaveLength(1);
++    expect(p.versions[0].answers).toEqual({ [budget]: "20k" });
++  });
++});
+diff --git a/src/session.ts b/src/session.ts
+new file mode 100644
+index 0000000..49b32b4
+--- /dev/null
++++ b/src/session.ts
+@@ -0,0 +1,99 @@
++import type { Analysis } from "./types";
++import type { AnswerSources, Answers } from "./exporters";
++import { initialVersion } from "./versions";
++import type { Version } from "./versions";
++
++/**
++ * The session lives only in this browser's localStorage. Nothing is sent anywhere.
++ * Every read and write is wrapped in try/catch: storage can be missing, full,
++ * blocked or hold something unexpected, and the app must work without it.
++ */
++
++export const SESSION_KEY = "briefready.session.v1";
++
++export interface Session {
++  analysis: Analysis;
++  answers: Answers;
++  sources: AnswerSources;
++  versions: Version[];
++  qMode?: "choices" | "plain";
++}
++
++type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
++
++function browserStore(): Store | null {
++  try {
++    return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
++  } catch {
++    return null;
++  }
++}
++
++const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
++const isStr = (x: unknown): x is string => typeof x === "string";
++const isStringMap = (x: unknown): x is Record<string, string> => isObj(x) && Object.values(x).every(isStr);
++const isSourceMap = (x: unknown): x is AnswerSources => isObj(x) && Object.values(x).every((v) => v === "typed" || v === "option");
++
++function validAnalysis(a: unknown): a is Analysis {
++  if (!isObj(a) || !isStr(a.text) || !isStr(a.projectType) || !Array.isArray(a.items) || !isObj(a.quoteCheck)) return false;
++  const text = a.text;
++  return a.items.every((i) => {
++    if (!isObj(i) || !isStr(i.id) || !isStr(i.title) || !isStr(i.detail) || !isStr(i.category)) return false;
++    if (i.status !== "confirmed" && i.status !== "unclear" && i.status !== "missing") return false;
++    if (![1, 2, 3].includes(i.priority as number)) return false;
++    if (!Array.isArray(i.quotes)) return false;
++    // The core rule: every quote exists, word for word, in the request that was pasted
++    return i.quotes.every((q) => isObj(q) && isStr(q.text) && typeof q.start === "number" && typeof q.end === "number" && text.slice(q.start, q.end) === q.text);
++  });
++}
++
++function validVersion(v: unknown): v is Version {
++  return isObj(v) && isStr(v.id) && isStr(v.label) && isStr(v.createdAt) && isStringMap(v.answers) && isSourceMap(v.sources) && (v.replyText === undefined || isStr(v.replyText)) && (v.changes === undefined || Array.isArray(v.changes));
++}
++
++/** Parse and check stored text. Returns null for anything that is not a valid session. */
++export function parseSession(raw: string | null): Session | null {
++  if (!raw) return null;
++  try {
++    const d: unknown = JSON.parse(raw);
++    if (!isObj(d) || !validAnalysis(d.analysis) || !isStringMap(d.answers) || !isSourceMap(d.sources)) return null;
++    if (!Array.isArray(d.versions) || !d.versions.every(validVersion)) return null;
++    const versions = d.versions.length ? (d.versions as Version[]) : [initialVersion(d.answers, d.sources)];
++    return {
++      analysis: d.analysis,
++      answers: d.answers,
++      sources: d.sources,
++      versions,
++      qMode: d.qMode === "plain" ? "plain" : "choices",
++    };
++  } catch {
++    return null;
++  }
++}
++
++export function loadSession(store: Store | null = browserStore()): Session | null {
++  try {
++    return store ? parseSession(store.getItem(SESSION_KEY)) : null;
++  } catch {
++    return null;
++  }
++}
++
++/** Returns true when the session was stored. */
++export function saveSession(session: Session, store: Store | null = browserStore()): boolean {
++  try {
++    if (!store) return false;
++    store.setItem(SESSION_KEY, JSON.stringify(session));
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++export function clearSession(store: Store | null = browserStore()): void {
++  try {
++    store?.removeItem(SESSION_KEY);
++  } catch {
++    /* nothing to do: storage is unavailable */
++  }
++}
+-- 
+2.43.0
+

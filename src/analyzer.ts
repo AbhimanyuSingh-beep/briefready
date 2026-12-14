@@ -129,6 +129,10 @@ const RELATIVE_RE = /\b(?:next|this) (?:week|month|weekend)\b|\btomorrow\b|\bton
 const MONEY_RE =
   /(?:\bbudget\s*(?:is|of|:)?\s*(?:around|about|approx\.?|up to|max(?:imum)?)?\s*)?(?:[$€£₹]\s?\d[\d,]*(?:\.\d+)?(?:\s?(?:k|lakhs?|lacs?|crores?|million|mn)\b)?|\b(?:rs\.?|inr|usd|eur|gbp)\s?\d[\d,]*(?:\.\d+)?(?:\s?(?:k|lakhs?|lacs?)\b)?|\b\d[\d,]*(?:\.\d+)?\s?(?:k\s)?(?:dollars|usd|rupees|inr|euros?|bucks)\b)/i;
 
+// "budget is 200" / "budget: 200" / "200 budget": an amount with no currency.
+const BARE_BUDGET_RE =
+  /\bbudget\s*(?:is|of|:|=|-)?\s*(?:around|about|approx\.?|up to|max(?:imum)?)?\s*\d[\d,]*(?:\.\d+)?(?:\s?k)?\b(?!\s*(?:%|days?|weeks?|months?|hours?|pages?|users?|items?))|\b\d[\d,]*(?:\.\d+)?(?:\s?k)?\s+budget\b/i;
+
 // Responsibilities
 const RESP_RES = [
   /\b(?:i|we|you|client|the client)(?:'ll|\s+(?:will|can|shall|would|am going to|are going to))?\s+(?:provide|supply|send|share|give|write|prepare|handle|manage|take care of|arrange|pay for|review|approve|test|upload|deliver)\b[^.,;!?\n]{0,50}/i,
@@ -490,6 +494,19 @@ export function analyze(text: string): Analysis {
     if (!q.text || isTaken(q)) continue;
     confirmed("Budget", "Budget / price", q, q.text);
     hasBudget = true;
+  }
+  // Amount stated without a currency: confirm the amount, never guess the currency.
+  if (!hasBudget) {
+    const bm = allMatches(BARE_BUDGET_RE, text)[0];
+    if (bm) {
+      const q = quoteOf(text, bm);
+      if (q.text && !isTaken(q)) {
+        confirmed("Budget", "Budget / price", q, q.text, "Amount stated in the request, but no currency was given.");
+        hasBudget = true;
+        const amt = q.text.match(/\d[\d,]*(?:\.\d+)?(?:\s?k)?/i)?.[0] ?? "that amount";
+        missing("Budget", "Budget currency", "An amount was given without a currency.", `Is the budget ${amt} in dollars, rupees, euros or another currency?`, 2);
+      }
+    }
   }
 
   // 6. Responsibilities
