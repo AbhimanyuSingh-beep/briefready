@@ -83,7 +83,7 @@ function headAt(line: string, k: number): boolean {
 /**
  * Where a free-text answer that starts at `from` ends: at the end of the line,
  * at a comma or semicolon followed by a new answer, or at a later, known
- * compact answer such as "5b" (only for higher question numbers, so "3D models" stays text).
+ * answer such as "5b" or "5:" (only for higher question numbers, so "3D models" stays text).
  */
 function textEnd(line: string, from: number, curN: number, byN: Map<number, QuestionEntry>): number {
   for (let j = from; j < line.length; j++) {
@@ -101,6 +101,12 @@ function textEnd(line: string, from: number, curN: number, byN: Map<number, Ques
         const e = byN.get(n);
         const idx = LETTERS.indexOf(m[2].toLowerCase());
         if (e && e.options && n > curN && idx <= e.options.length) return j;
+      }
+      // "20k 3: about 5 pages": a later, known question written as "3:" or "3)" (not "3 -", so "4 - 6 weeks" stays text)
+      const d = sticky(DELIM, line, k);
+      if (d && (d[2] === ":" || d[2] === ")")) {
+        const n = Number(d[1]);
+        if (n > curN && byN.has(n)) return j;
       }
     }
   }

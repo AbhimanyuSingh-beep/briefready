@@ -58,11 +58,12 @@ function line(v: View): string {
   return `- ${v.title}: ${TBC}`;
 }
 
-export function buildBrief(a: Analysis, views: View[]): string {
+/** `versionLabel` (for example "v2") is added to the title when the brief belongs to a saved version. */
+export function buildBrief(a: Analysis, views: View[], versionLabel?: string): string {
   const c = countByStatus(views);
   const total = views.length;
   const out: string[] = [];
-  out.push("# Project brief (draft)", "");
+  out.push(versionLabel ? `# Project brief ${versionLabel} (draft)` : "# Project brief (draft)", "");
   out.push(`_Built only from what the client wrote. Anything marked "${TBC}" still needs the client's answer._`, "");
   out.push("## Original request", "", ...a.text.trim().split("\n").map((l) => `> ${l}`), "");
   out.push("## Summary", "");

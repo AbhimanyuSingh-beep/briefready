@@ -101,6 +101,17 @@ describe("parseReply: reply styles", () => {
     ]);
   });
 
+  it("a later answer written as N: ends an open value: 2d x 3: y", () => {
+    const r = parseReply("1b 4a 20k 5: call me first", ENTRIES);
+    expect(vals(r)).toEqual([
+      [1, "3 to 5 pages"],
+      [4, "A fixed amount: 20k"],
+      [5, "call me first"],
+    ]);
+    // a range inside the text is not a new answer
+    expect(vals(parseReply("4a 4 - 6k", ENTRIES))).toEqual([[4, "A fixed amount: 4 - 6k"]]);
+  });
+
   it("reads the something-else letter followed by text", () => {
     const r = parseReply("3f after the holidays\n2d: 4 rounds", ENTRIES);
     expect(vals(r)).toEqual([
