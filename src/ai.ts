@@ -9,7 +9,7 @@ import { verifyQuotes } from "./analyzer";
  *   1. the JSON must match the schema below (anything else is rejected),
  *   2. every point must carry a quote that appears word for word in the request,
  *   3. points that only repeat something the rules engine already found are skipped,
- *   4. the AI can only add Confirmed or Unclear points. It can never create Missing items.
+ *   4. the AI can only add Unclear points. It can never confirm anything or create Missing items.
  * Quotes are located again here, in the browser, so the check does not depend on the server.
  */
 
@@ -94,7 +94,9 @@ export function mergeAiPoints(base: Analysis, points: AiPoint[]): Analysis {
   for (const p of points) {
     if (added >= AI_MAX_POINTS) break;
     const title = p.title.trim().replace(/\s+/g, " ");
-    const status = p.status === "confirmed" || p.status === "unclear" ? p.status : null;
+    // The model may say "confirmed" or "unclear", but anything it says is shown as Unclear:
+    // only the rules engine or the user can settle a point. AI points are suggestions to check.
+    const status = p.status === "confirmed" || p.status === "unclear" ? ("unclear" as const) : null;
     const range = locate(base.text, p.quote);
     // schema or proof failed: the point is dropped, never shown
     if (!status || title.length < 2 || title.length > 80 || !range) {
@@ -111,9 +113,9 @@ export function mergeAiPoints(base: Analysis, points: AiPoint[]): Analysis {
       status,
       category,
       title,
-      detail: (p.why?.trim() || (status === "unclear" ? "Wording the AI flagged as needing a decision." : "Stated in the request.")).slice(0, 240),
+      detail: (p.why?.trim() || "Found by AI in the request. Please check it and settle it with the client.").slice(0, 240),
       quotes: [{ ...range, text }],
-      question: status === "unclear" ? (p.question?.trim() || `You said “${text}”. Can you say exactly what you mean?`).slice(0, 240) : undefined,
+      question: (p.question?.trim() || `You said “${text}”. Can you say exactly what you mean?`).slice(0, 240),
       priority: 2,
       optionKey: undefined,
       source: "ai",

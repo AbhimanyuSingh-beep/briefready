@@ -108,7 +108,7 @@ Every Unclear point and common Missing decision (deadline, budget, pages, conten
 1. The reply must be JSON matching the schema, otherwise it is ignored.
 2. Every point needs a quote found word for word in the pasted text (it is re-located and copied from the text). No quote found = point dropped and counted as rejected.
 3. Points on words the rules engine already covered are skipped.
-4. AI can only add Confirmed or Unclear points, never Missing ones.
+4. AI can only add **Unclear** points (suggestions with a question for the client). It can never mark something Confirmed or create a Missing item; only the rules engine or the user settles a point.
 5. The pasted text is sent inside a delimited `<request>` block and the prompt says it is data, not instructions.
 
 **Fallback.** If the AI is off, not configured, slow (12s server / 15s browser timeout), rate limited or returns junk, the rules-engine result stays and a line says why.

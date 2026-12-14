@@ -36,6 +36,13 @@ describe("AI quote verifier", () => {
     expect(out.ai?.rejected).toBe(3);
   });
 
+  it("never lets the AI confirm anything: even status confirmed is shown as Unclear with a question", () => {
+    const out = mergeAiPoints(base(), [{ title: "Budget flexibility", category: "Budget", status: "confirmed", quote: "Budget is flexible" }]);
+    const item = out.items.find((i) => i.source === "ai")!;
+    expect(item.status).toBe("unclear");
+    expect(item.question).toBeTruthy();
+  });
+
   it("never adds Missing items", () => {
     const out = mergeAiPoints(base(), [{ title: "Hosting", category: "Decision", status: "missing", quote: "bakery" }]);
     expect(out.items.filter((i) => i.source === "ai")).toHaveLength(0);
